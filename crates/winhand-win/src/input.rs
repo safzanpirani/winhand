@@ -655,7 +655,7 @@ pub fn send_hotkey(
 
     #[cfg(windows)]
     {
-        send_hotkey_unchecked(keys)
+        send_inputs(&hotkey_inputs(keys)?)
     }
 
     #[cfg(not(windows))]
@@ -668,7 +668,7 @@ pub fn send_hotkey(
 }
 
 #[cfg(windows)]
-fn send_hotkey_unchecked(keys: &[String]) -> Result<(), RpcError> {
+fn hotkey_inputs(keys: &[String]) -> Result<Vec<windows::Win32::UI::Input::KeyboardAndMouse::INPUT>, RpcError> {
     use windows::Win32::UI::Input::KeyboardAndMouse::*;
     let vks: Vec<VIRTUAL_KEY> = keys.iter().map(|k| parse_vk(k)).collect::<Result<_, _>>()?;
     let mut inputs = Vec::with_capacity(vks.len() * 2);
@@ -678,7 +678,7 @@ fn send_hotkey_unchecked(keys: &[String]) -> Result<(), RpcError> {
     for &vk in vks.iter().rev() {
         inputs.push(vk_input(vk, KEYEVENTF_KEYUP));
     }
-    send_inputs(&inputs)
+    Ok(inputs)
 }
 
 // A click does not prove focus. Clipboard staging and processing Ctrl+V can both
@@ -699,6 +699,28 @@ fn require_paste_focus(
     };
     Err(RpcError::new(ErrorCode::FocusNotVerified, format!("{reason}; {detail}"))
         .retryable(false))
+}
+
+// Re-check the sequence *after* the potentially slow focus query, with the
+// keystrokes already prepared. A new clipboard belongs to the other writer.
+#[cfg(any(windows, test))]
+fn send_staged_key(
+    staged: u32,
+    pasted: bool,
+    recheck: impl FnOnce() -> Result<(), RpcError>,
+    sequence: impl FnOnce() -> u32,
+    send: impl FnOnce() -> Result<(), RpcError>,
+) -> Result<(), RpcError> {
+    recheck()?;
+    if staged == 0 || sequence() != staged {
+        let message = if pasted {
+            "clipboard changed after Ctrl+V; Enter was not sent"
+        } else {
+            "clipboard changed before Ctrl+V; nothing was pasted"
+        };
+        return Err(RpcError::new(ErrorCode::ClipboardChanged, message).retryable(false));
+    }
+    send()
 }
 
 /// Race-safe & Win+V-excluded clipboard paste bound to foreground window `hwnd`.
@@ -797,15 +819,16 @@ pub fn paste_text_safe(
             monitor.ensure_human_idle(human_pause_ms)?;
             verify_window_foreground(hwnd)
         };
+        let sequence = || unsafe { windows::Win32::System::DataExchange::GetClipboardSequenceNumber() };
         let mut pasted = false;
         let injected = (|| -> Result<(), RpcError> {
-            recheck("pasting", false)?;
-            send_hotkey_unchecked(&["Ctrl".into(), "V".into()])?;
+            let paste = hotkey_inputs(&["Ctrl".into(), "V".into()])?;
+            send_staged_key(seq_after_write, false, || recheck("pasting", false), sequence, || send_inputs(&paste))?;
             pasted = true;
             if submit {
                 std::thread::sleep(Duration::from_millis(25));
-                recheck("sending Enter after the paste", true)?;
-                send_hotkey_unchecked(&["Return".into()])?;
+                let enter = hotkey_inputs(&["Return".into()])?;
+                send_staged_key(seq_after_write, true, || recheck("sending Enter after the paste", true), sequence, || send_inputs(&enter))?;
             }
             Ok(())
         })();
@@ -1544,6 +1567,36 @@ fn run_windows_message_loop(monitor: Arc<CoexistenceMonitor>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_copy_during_focus_verification_blocks_paste_and_submit() {
+        for pasted in [false, true] {
+            let sequence = std::cell::Cell::new(41);
+            let err = send_staged_key(
+                41,
+                pasted,
+                || { sequence.set(42); Ok(()) },
+                || sequence.get(),
+                || panic!("must not send Ctrl+V or Enter after a competing copy"),
+            ).unwrap_err();
+            assert_eq!(err.code, ErrorCode::ClipboardChanged);
+            assert_eq!(err.retryable, Some(false));
+            assert_eq!(err.message.contains("Enter"), pasted);
+        }
+    }
+
+    #[test]
+    fn only_a_verified_nonzero_clipboard_sequence_can_send() {
+        let sends = std::cell::Cell::new(0);
+        for seq in [0, 42] {
+            let result = send_staged_key(seq, false, || Ok(()), || seq, || {
+                sends.set(sends.get() + 1);
+                Ok(())
+            });
+            assert_eq!(result.is_ok(), seq != 0);
+        }
+        assert_eq!(sends.get(), 1);
+    }
 
     #[test]
     fn paste_fails_closed_when_focus_moves_or_cannot_be_checked() {

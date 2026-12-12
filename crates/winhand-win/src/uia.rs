@@ -277,8 +277,23 @@ impl UiaEngine {
         Ok((node.map(|n| n.rect), refound))
     }
 
+    /// Read the current focus directly, independent of the observation ledger.
+    pub fn focused_runtime_id(&self) -> Result<ResponsePayload, RpcError> {
+        #[cfg(windows)]
+        if let Ok(focused) = unsafe { self.automation.GetFocusedElement() } {
+            let runtime_id = read_runtime_id(&focused);
+            if !runtime_id.is_empty() {
+                return Ok(ResponsePayload::FocusedRuntimeId { runtime_id });
+            }
+        }
+        Err(RpcError::new(
+            ErrorCode::FocusNotVerified,
+            "cannot verify the focused control's RuntimeId",
+        ))
+    }
+
     /// Attempt Tier 1 zero-focus UIA execution for `req`.
-    pub fn act_tier1(&mut self, req: &ActRequest) -> Result<UiaActOutcome, RpcError> {
+    pub fn act_tier1(&mut self, req: &ActRequest) -> Result<ResponsePayload, RpcError> {
         #[cfg(windows)]
         {
             if crate::dpi::is_window_hung(req.hwnd) {
@@ -308,14 +323,13 @@ impl UiaEngine {
                     refound: false,
                     detail: format!("point target ({x}, {y})"),
                     focus_verified: false,
-                });
+                }.into_payload());
             }
 
             match &req.kind {
                 ActionKind::Click { .. }
                 | ActionKind::Move
                 | ActionKind::TypeText { .. }
-                | ActionKind::PasteText { .. }
                 | ActionKind::Hotkey { .. }
                 | ActionKind::Scroll { .. } => {
                     return Err(RpcError::new(
@@ -333,7 +347,33 @@ impl UiaEngine {
                 )
             })?;
 
-            self.execute_pattern_on_node(req.hwnd, &target_node, &req.kind, refound, rect)
+            let execute = |kind| {
+                self.execute_pattern_on_node(req.hwnd, &target_node, kind, refound, rect)
+            };
+            if !matches!(req.kind, ActionKind::PasteText { .. }) {
+                match execute(&req.kind) {
+                    Err(e) if req.foreground_fallback
+                        && matches!(req.kind, ActionKind::SetValue { .. })
+                        && e.code == ErrorCode::Unsupported => {}
+                    result => return result.map(UiaActOutcome::into_payload),
+                }
+            }
+            // The original node and its live center must come from one worker
+            // turn. Locate verifies the live RuntimeId against this exact node.
+            if target_node.runtime_id.is_empty() {
+                return Err(RpcError::new(
+                    ErrorCode::FocusNotVerified,
+                    "cannot pin a paste target without a RuntimeId",
+                ));
+            }
+            let located = execute(&ActionKind::Locate)?;
+            let rect = located.resolved_rect.ok_or_else(|| {
+                RpcError::new(ErrorCode::NotFound, "paste target has no live bounds")
+            })?;
+            Ok(ResponsePayload::PasteTarget {
+                runtime_id: target_node.runtime_id,
+                point: rect.center(),
+            })
         }
 
         #[cfg(not(windows))]

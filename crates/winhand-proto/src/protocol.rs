@@ -33,9 +33,10 @@ pub enum ErrorCode {
     Unsupported,
     /// The daemon is draining for shutdown and refuses new work.
     ShuttingDown,
-    /// A value was set but the element did not verifiably take keyboard focus, so the
-    /// requested submit keystroke was not sent.
+    /// The intended control could not be verified before keyboard input.
     FocusNotVerified,
+    /// The clipboard no longer contains the staged paste, or its sequence is unavailable.
+    ClipboardChanged,
     /// A point target's `expect_frame` no longer matches the window's visible frame: the
     /// screenshot it came from is stale.
     StaleCapture,
@@ -320,6 +321,8 @@ pub enum RequestOp {
     Observe(ObserveRequest),
     Find(FindRequest),
     Act(ActRequest),
+    /// Worker-only query. The supervisor rejects it on the public transport.
+    FocusedRuntimeId,
     Batch(BatchRequest),
     WaitChange(WaitChangeRequest),
     Capture(CaptureRequest),
@@ -772,6 +775,14 @@ pub enum ResponsePayload {
         hwnd: u64,
         epoch: u32,
         matches: Vec<UiNode>,
+    },
+    /// Private worker replies. Never re-resolve a paste locator after this point.
+    PasteTarget {
+        runtime_id: Vec<i32>,
+        point: Point,
+    },
+    FocusedRuntimeId {
+        runtime_id: Vec<i32>,
     },
     Act {
         tier_used: String,

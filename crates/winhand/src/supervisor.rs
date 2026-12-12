@@ -30,7 +30,7 @@ use winhand_win::input::{
     CoexistenceMonitor, focus_window, paste_text_safe, send_hotkey, send_mouse, send_scroll,
     send_unicode_text, set_window_state,
 };
-use winhand_win::uia::{UiaActOutcome, UiaEngine};
+use winhand_win::uia::UiaEngine;
 use std::collections::HashSet;
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -252,9 +252,8 @@ impl InProcessWorker {
                     let res = match &job.req.op {
                         RequestOp::Observe(obs) => engine.observe(obs),
                         RequestOp::Find(find) => engine.find(find),
-                        RequestOp::Act(act) => {
-                            engine.act_tier1(act).map(UiaActOutcome::into_payload)
-                        }
+                        RequestOp::Act(act) => engine.act_tier1(act),
+                        RequestOp::FocusedRuntimeId => engine.focused_runtime_id(),
                         _ => Err(RpcError::new(
                             ErrorCode::InvalidRequest,
                             "unsupported worker op",
@@ -785,6 +784,10 @@ impl Supervisor {
                     });
                     self.worker_payload(req.id, op, self.request_deadline(start, req.deadline_ms))
                 }),
+            RequestOp::FocusedRuntimeId => Err(RpcError::new(
+                ErrorCode::InvalidRequest,
+                "worker-only operation",
+            )),
             RequestOp::Act(act) => self.prepare_act(act, &mut others).and_then(|act| {
                 self.execute_act(
                     req.id,
@@ -1054,6 +1057,17 @@ impl Supervisor {
         }
     }
 
+    fn focused_runtime_id(&self, req_id: u64, deadline: Instant) -> Result<Vec<i32>, RpcError> {
+        match self.worker_payload(req_id, RequestOp::FocusedRuntimeId, deadline)? {
+            ResponsePayload::FocusedRuntimeId { runtime_id } if !runtime_id.is_empty() => Ok(runtime_id),
+            _ => Err(RpcError::new(ErrorCode::FocusNotVerified, "missing focused RuntimeId")),
+        }
+    }
+
+    fn paste_focused(&self, req_id: u64, deadline: Instant, original: &[i32]) -> Result<bool, RpcError> {
+        Ok(!original.is_empty() && self.focused_runtime_id(req_id, deadline)? == original)
+    }
+
     /// `fg_held`: the caller already holds `foreground_lock` (a batch after `focus_window`).
     fn execute_act(
         &self,
@@ -1106,17 +1120,23 @@ impl Supervisor {
             ActionKind::Click { .. }
                 | ActionKind::Move
                 | ActionKind::TypeText { .. }
-                | ActionKind::PasteText { .. }
                 | ActionKind::Hotkey { .. }
                 | ActionKind::Scroll { .. }
         );
 
-        if !is_tier2_direct {
-            // SetValue(submit) focuses the element inside the worker, so it is foreground input:
-            // gate it on human idle and hold the foreground lock until Enter is delivered.
+        let paste = matches!(act.kind, ActionKind::PasteText { .. });
+        let may_paste = paste || (act.foreground_fallback && matches!(act.kind, ActionKind::SetValue { .. }));
+        // Hold the lock from the initial resolution through Enter. Other clients
+        // can still observe the window, so carry the identity, never the locator.
+        let _paste_guard = if may_paste { self.foreground_guard(fg_held, deadline)? } else { None };
+        let mut pinned = None;
+        if paste && matches!(act.target, ElementTarget::Focused) {
+            winhand_win::input::verify_window_foreground(act.hwnd)?;
+            pinned = Some((self.focused_runtime_id(req_id, deadline)?, None));
+        } else if !is_tier2_direct {
             let submit = matches!(act.kind, ActionKind::SetValue { submit: true, .. });
             let fg_guard = if submit {
-                let guard = self.foreground_guard(fg_held, deadline)?;
+                let guard = self.foreground_guard(fg_held || may_paste, deadline)?;
                 self.monitor.ensure_human_idle(act.human_pause_ms)?;
                 guard
             } else {
@@ -1126,12 +1146,27 @@ impl Supervisor {
             let worker_req = RequestEnvelope {
                 id: req_id,
                 deadline_ms: None,
-                op: RequestOp::Act(act.clone()),
+                op: RequestOp::Act(if paste {
+                    ActRequest {
+                        kind: ActionKind::PasteText { text: String::new(), submit: false },
+                        hwnd: act.hwnd,
+                        window: None,
+                        target: act.target.clone(),
+                        foreground_fallback: false,
+                        refind_stale_tokens: act.refind_stale_tokens,
+                        human_pause_ms: act.human_pause_ms,
+                    }
+                } else {
+                    act.clone()
+                }),
             };
             let resp = self.call_worker(&worker_req, true, deadline)?;
-            if resp.ok
-                && let Some(payload) = resp.result
-            {
+            if let Some(ResponsePayload::PasteTarget { runtime_id, point }) = resp.result {
+                if !resp.ok || !may_paste || runtime_id.is_empty() {
+                    return Err(RpcError::new(ErrorCode::FocusNotVerified, "invalid paste target"));
+                }
+                pinned = Some((runtime_id, Some(point)));
+            } else if resp.ok && let Some(payload) = resp.result {
                 if submit {
                     let ResponsePayload::Act { focus_verified, .. } = &payload else {
                         return Err(RpcError::new(
@@ -1156,19 +1191,19 @@ impl Supervisor {
                 }
                 drop(fg_guard);
                 return Ok(payload);
-            }
-            drop(fg_guard);
-            let err = resp
-                .error
-                .unwrap_or_else(|| RpcError::new(ErrorCode::Internal, "empty worker response"));
-            if !act.foreground_fallback || err.code != ErrorCode::Unsupported {
-                return Err(err);
+            } else {
+                let err = resp.error.unwrap_or_else(|| {
+                    RpcError::new(ErrorCode::Internal, "empty worker response")
+                });
+                if may_paste || !act.foreground_fallback || err.code != ErrorCode::Unsupported {
+                    return Err(err);
+                }
             }
         }
 
         // Everything below is foreground input: take the lock before resolving the target, so
         // the resolution and the input happen without another client's input in between.
-        let _fg_guard = self.foreground_guard(fg_held, deadline)?;
+        let _fg_guard = self.foreground_guard(fg_held || may_paste, deadline)?;
 
         // Pointer actions and the semantic fallback need a point: either the explicit point, or
         // the element's live center from an exact identity match. Never a fuzzy guess.
@@ -1180,9 +1215,10 @@ impl Supervisor {
                 | ActionKind::Invoke
                 | ActionKind::Select
                 | ActionKind::Toggle
-                | ActionKind::SetValue { .. }
         );
-        let point = if needs_point {
+        let point = if matches!(act.kind, ActionKind::SetValue { .. }) {
+            pinned.as_ref().and_then(|(_, point)| *point)
+        } else if needs_point {
             Some(self.locate_target(req_id, act, deadline)?.0)
         } else {
             None
@@ -1225,12 +1261,9 @@ impl Supervisor {
             }
         }
 
-        let paste_focused = || match act.target {
-            ElementTarget::Focused if matches!(act.kind, ActionKind::PasteText { .. }) => Ok(true),
-            ElementTarget::Locator { .. } | ElementTarget::Token { .. } => {
-                self.locate_target(req_id, act, deadline).map(|(_, focused)| focused)
-            }
-            _ => Ok(false),
+        let paste_focused = || {
+            let Some((original, _)) = &pinned else { return Ok(false) };
+            self.paste_focused(req_id, deadline, original)
         };
         ensure_before(deadline, true, "foreground input")?;
         let pause = act.human_pause_ms;
@@ -1969,6 +2002,33 @@ mod tests {
         let token = read_token_file(&tok_path).unwrap();
         assert_ne!(token, "stale-token");
         (sup, dir, token)
+    }
+
+    #[test]
+    fn replacing_a_same_named_control_cannot_retarget_a_pending_paste() {
+        let (sup, dir, _) = test_supervisor("paste-pin");
+        let (tx, rx) = mpsc::channel::<InProcessJob>();
+        *sup.worker.lock().unwrap() = Some(WorkerBackend::InProcess(InProcessWorker { tx }));
+        let worker = std::thread::spawn(move || {
+            // A replacement control now matches the original locator. A second
+            // locator lookup would report it focused, but its RuntimeId differs.
+            for runtime_id in [vec![42, 7], vec![42, 8], vec![]] {
+                let job = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                let reply = match job.req.op {
+                    RequestOp::FocusedRuntimeId => ResponsePayload::FocusedRuntimeId { runtime_id },
+                    _ => panic!("the focus check must not resolve a locator"),
+                };
+                job.reply_tx.send(ResponseEnvelope::ok(job.req.id, 0, reply)).unwrap();
+            }
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let original = [42, 7];
+        assert!(sup.paste_focused(1, deadline, &original).unwrap());
+        assert!(!sup.paste_focused(1, deadline, &original).unwrap());
+        assert_eq!(sup.paste_focused(1, deadline, &original).unwrap_err().code, ErrorCode::FocusNotVerified);
+        assert!(!sup.paste_focused(1, deadline, &[]).unwrap());
+        worker.join().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Run the client half of the handshake and return the client's sealer.

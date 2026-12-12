@@ -57,12 +57,12 @@ pub fn run_worker() -> Result<(), CliError> {
                 }
                 Err(err) => ResponseEnvelope::err(req_id, start.elapsed().as_millis() as u64, err),
             },
+            RequestOp::FocusedRuntimeId => match engine.focused_runtime_id() {
+                Ok(payload) => ResponseEnvelope::ok(req_id, start.elapsed().as_millis() as u64, payload),
+                Err(err) => ResponseEnvelope::err(req_id, start.elapsed().as_millis() as u64, err),
+            },
             RequestOp::Act(act) => match engine.act_tier1(act) {
-                Ok(outcome) => ResponseEnvelope::ok(
-                    req_id,
-                    start.elapsed().as_millis() as u64,
-                    outcome.into_payload(),
-                ),
+                Ok(payload) => ResponseEnvelope::ok(req_id, start.elapsed().as_millis() as u64, payload),
                 Err(err) => ResponseEnvelope::err(req_id, start.elapsed().as_millis() as u64, err),
             },
             _ => ResponseEnvelope::err(
