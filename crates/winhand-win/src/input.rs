@@ -907,17 +907,39 @@ impl Drop for ClipboardSession {
     }
 }
 
-/// Snapshot, empty and write the clipboard in one session. Returns the snapshot and the
-/// sequence number after the write. On any failure after `EmptyClipboard` the snapshot is
-/// written back before the session closes.
+// Closing the clipboard can publish synthesized text formats and advance its
+// sequence. Sample only after close, then check ownership so a competing copy
+// in the gap can never become the baseline for a paste or a restore.
+#[cfg(any(windows, test))]
+fn published_sequence<S>(
+    session: S,
+    sequence: impl FnOnce() -> u32,
+    still_owned: impl FnOnce() -> bool,
+) -> Result<u32, RpcError> {
+    drop(session);
+    let seq = sequence();
+    if !still_owned() {
+        return Err(RpcError::new(
+            ErrorCode::ClipboardChanged,
+            "another writer took clipboard ownership during staging; nothing was pasted",
+        )
+        .retryable(false));
+    }
+    Ok(seq)
+}
+
+/// Snapshot, empty and write the clipboard in one session. Return the sequence
+/// after publishing. If writing fails, restore the saved formats before close.
 #[cfg(windows)]
 fn stage_clipboard_text(
     owner: windows::Win32::Foundation::HWND,
     text: &str,
 ) -> Result<(ClipboardSnapshot, u32), RpcError> {
-    use windows::Win32::System::DataExchange::{EmptyClipboard, GetClipboardSequenceNumber};
+    use windows::Win32::System::DataExchange::{
+        EmptyClipboard, GetClipboardOwner, GetClipboardSequenceNumber,
+    };
 
-    let _session = ClipboardSession::open(owner, Duration::from_millis(200))?;
+    let session = ClipboardSession::open(owner, Duration::from_millis(200))?;
     let saved = snapshot_open_clipboard()?;
     unsafe { EmptyClipboard() }
         .map_err(|e| RpcError::new(ErrorCode::Internal, format!("EmptyClipboard failed: {e}")))?;
@@ -934,7 +956,11 @@ fn stage_clipboard_text(
         }
         return Err(err);
     }
-    let seq = unsafe { GetClipboardSequenceNumber() };
+    let seq = published_sequence(
+        session,
+        || unsafe { GetClipboardSequenceNumber() },
+        || unsafe { GetClipboardOwner() }.ok() == Some(owner),
+    )?;
     Ok((saved, seq))
 }
 
@@ -1567,6 +1593,21 @@ fn run_windows_message_loop(monitor: Arc<CoexistenceMonitor>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_our_own_post_close_sequence_can_become_the_paste_baseline() {
+        use std::cell::Cell;
+        struct PublishingSession<'a>(&'a Cell<u32>);
+        impl Drop for PublishingSession<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.0.get() + 3);
+            }
+        }
+        let seq = Cell::new(54);
+        let publish = |owned| published_sequence(PublishingSession(&seq), || seq.get(), || owned);
+        assert_eq!(publish(true).unwrap(), 57);
+        assert_eq!(publish(false).unwrap_err().code, ErrorCode::ClipboardChanged);
+    }
 
     #[test]
     fn a_copy_during_focus_verification_blocks_paste_and_submit() {
