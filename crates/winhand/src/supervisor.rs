@@ -1189,10 +1189,7 @@ impl Supervisor {
         };
 
         // Keyboard input with an element target goes only to that element: it must hold focus.
-        if matches!(
-            act.kind,
-            ActionKind::TypeText { .. } | ActionKind::PasteText { .. } | ActionKind::Hotkey { .. }
-        ) {
+        if matches!(act.kind, ActionKind::TypeText { .. } | ActionKind::Hotkey { .. }) {
             match act.target {
                 ElementTarget::Focused => {}
                 ElementTarget::Point { .. } => {
@@ -1228,6 +1225,13 @@ impl Supervisor {
             }
         }
 
+        let paste_focused = || match act.target {
+            ElementTarget::Focused if matches!(act.kind, ActionKind::PasteText { .. }) => Ok(true),
+            ElementTarget::Locator { .. } | ElementTarget::Token { .. } => {
+                self.locate_target(req_id, act, deadline).map(|(_, focused)| focused)
+            }
+            _ => Ok(false),
+        };
         ensure_before(deadline, true, "foreground input")?;
         let pause = act.human_pause_ms;
         let act_payload = |tier: &str, detail: String| ResponsePayload::Act {
@@ -1268,7 +1272,7 @@ impl Supervisor {
                     pause,
                 )?;
                 ensure_before(deadline, false, "pasting the value")?;
-                paste_text_safe(act.hwnd, value, *submit, &self.monitor, pause, deadline)?;
+                paste_text_safe(act.hwnd, value, *submit, &self.monitor, pause, deadline, paste_focused)?;
                 Ok(act_payload(
                     "tier2_semantic_fallback_paste",
                     format!(
@@ -1299,7 +1303,7 @@ impl Supervisor {
                 ))
             }
             (ActionKind::PasteText { text, submit }, _) => {
-                paste_text_safe(act.hwnd, text, *submit, &self.monitor, pause, deadline)?;
+                paste_text_safe(act.hwnd, text, *submit, &self.monitor, pause, deadline, paste_focused)?;
                 Ok(act_payload(
                     "tier2_clipboard_excluded_paste",
                     format!(

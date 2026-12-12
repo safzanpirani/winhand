@@ -681,6 +681,26 @@ fn send_hotkey_unchecked(keys: &[String]) -> Result<(), RpcError> {
     send_inputs(&inputs)
 }
 
+// A click does not prove focus. Clipboard staging and processing Ctrl+V can both
+// give another control time to take focus, even within the same window.
+fn require_paste_focus(
+    focused: &impl Fn() -> Result<bool, RpcError>,
+    pasted: bool,
+) -> Result<(), RpcError> {
+    let reason = match focused() {
+        Ok(true) => return Ok(()),
+        Ok(false) => "the intended control does not have keyboard focus".into(),
+        Err(e) => e.message,
+    };
+    let detail = if pasted {
+        "text was pasted, but Enter was not sent"
+    } else {
+        "nothing was pasted"
+    };
+    Err(RpcError::new(ErrorCode::FocusNotVerified, format!("{reason}; {detail}"))
+        .retryable(false))
+}
+
 /// Race-safe & Win+V-excluded clipboard paste bound to foreground window `hwnd`.
 ///
 /// Stages the clipboard in one open session (snapshot, empty, write; restore on any staging
@@ -695,9 +715,11 @@ pub fn paste_text_safe(
     monitor: &CoexistenceMonitor,
     human_pause_ms: u64,
     deadline: Instant,
+    focused: impl Fn() -> Result<bool, RpcError>,
 ) -> Result<(), RpcError> {
     monitor.ensure_human_idle(human_pause_ms)?;
     verify_window_foreground(hwnd)?;
+    require_paste_focus(&focused, false)?;
 
     #[cfg(windows)]
     {
@@ -764,6 +786,7 @@ pub fn paste_text_safe(
         };
 
         let recheck = |what: &str, applied: bool| -> Result<(), RpcError> {
+            require_paste_focus(&focused, applied)?;
             if Instant::now() >= deadline {
                 return Err(RpcError::new(
                     ErrorCode::Timeout,
@@ -1521,6 +1544,24 @@ fn run_windows_message_loop(monitor: Arc<CoexistenceMonitor>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paste_fails_closed_when_focus_moves_or_cannot_be_checked() {
+        let focus = std::cell::Cell::new(true);
+        let check = || Ok(focus.get());
+        require_paste_focus(&check, false).unwrap();
+        focus.set(false);
+        let before = require_paste_focus(&check, false).unwrap_err();
+        assert_eq!(before.code, ErrorCode::FocusNotVerified);
+        assert!(before.message.contains("nothing was pasted"));
+        let after = require_paste_focus(&check, true).unwrap_err();
+        assert!(after.message.contains("Enter was not sent"));
+        assert_eq!(after.retryable, Some(false));
+        let stale = || Err(RpcError::new(ErrorCode::StaleToken, "control disappeared"));
+        let err = require_paste_focus(&stale, false).unwrap_err();
+        assert_eq!(err.code, ErrorCode::FocusNotVerified);
+        assert_eq!(err.retryable, Some(false));
+    }
 
     #[test]
     fn only_tagged_input_is_the_daemons_own() {
