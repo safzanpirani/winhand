@@ -48,7 +48,10 @@ pub fn run_call(args: &CallArgs) -> Result<(), CliError> {
         ))
     })?;
     let _ = stream.set_nodelay(true);
-    let io_timeout = Duration::from_millis(args.deadline_ms.unwrap_or(10_000));
+    // The daemon answers at the deadline itself; hanging up at the same moment would lose its
+    // explanation and report an unknown outcome.
+    let io_timeout =
+        Duration::from_millis(args.deadline_ms.unwrap_or(10_000)) + Duration::from_secs(2);
     let _ = stream.set_read_timeout(Some(io_timeout));
     let _ = stream.set_write_timeout(Some(io_timeout));
 

@@ -91,8 +91,15 @@ impl RpcError {
     /// Fill the standard hint for codes whose remedy is always the same.
     #[must_use]
     pub fn with_default_hint(mut self) -> Self {
-        if self.hint.is_none() && self.code == ErrorCode::StaleToken {
-            self.hint = Some("re-observe the window".into());
+        if self.hint.is_none() {
+            self.hint = match self.code {
+                ErrorCode::StaleToken => Some("re-observe the window".into()),
+                ErrorCode::ProviderHung => Some(
+                    "the app may be busy or waiting on a dialog: list windows, then capture one and click a point in it"
+                        .into(),
+                ),
+                _ => None,
+            };
         }
         self
     }
@@ -351,7 +358,8 @@ pub struct ObserveRequest {
     pub role: Option<String>,
     #[serde(default)]
     pub include_offscreen: bool,
-    #[serde(default)]
+    /// Read web content inside Chromium/Electron windows. `false` stops at the page's Document.
+    #[serde(default = "default_true")]
     pub traverse_document: bool,
 }
 
@@ -369,17 +377,17 @@ impl ObserveRequest {
             filter: None,
             role: None,
             include_offscreen: false,
-            traverse_document: false,
+            traverse_document: true,
         }
     }
 }
 
 const fn default_max_nodes() -> usize {
-    250
+    600
 }
 
 const fn default_max_depth() -> u16 {
-    20
+    32
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -939,7 +947,7 @@ mod tests {
         };
         assert_eq!(
             (obs.hwnd, obs.max_nodes, obs.window.is_none()),
-            (0, 250, true)
+            (0, 600, true)
         );
         let BatchStep::Launch(launch) = &batch.steps[5] else {
             panic!()

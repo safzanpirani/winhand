@@ -554,30 +554,118 @@ pub fn project_context(
         .collect()
 }
 
+/// Longest name or value printed in a listing; the rest stays available through `nodes`.
+const MAX_LISTED_CHARS: usize = 200;
+
+fn listed(text: &str) -> String {
+    match text.char_indices().nth(MAX_LISTED_CHARS) {
+        None => format!("{text:?}"),
+        Some((cut, _)) => format!(
+            "{:?}… (+{} chars)",
+            &text[..cut],
+            text[cut..].chars().count()
+        ),
+    }
+}
+
+/// A node can be redundant only when it carries no state, value or distinct action.
+fn is_plain(n: &UiNode) -> bool {
+    n.enabled
+        && n.selected != Some(true)
+        && n.value.as_deref().is_none_or(str::is_empty)
+        && !n.focused
+        && n.actions.iter().all(|a| a == "scroll_into_view")
+}
+
 /// Render a token-efficient indented tree listing for LLM consumption.
+///
+/// A whole tree leaves out unnamed containers, scroll bar parts and text that repeats its
+/// parent's name; every node keeps its token and stays in `nodes`. Filtered and diff listings
+/// print every node they were given.
 #[must_use]
 pub fn render_compact_nodes(nodes: &[AnnotatedNode]) -> String {
+    let whole = nodes.iter().all(|n| n.mark == "node");
+    let base = nodes.iter().map(|n| n.node.depth).min().unwrap_or(0);
     let mut out = String::new();
+    // Listed ancestors of the current node: tree depth and name.
+    let mut parents: Vec<(u16, &str)> = Vec::new();
+    let mut hidden_below: Option<u16> = None;
     for item in nodes {
         let n = &item.node;
-        let indent = "  ".repeat(usize::from(n.depth.min(12)));
+        let level = if whole {
+            if hidden_below.is_some_and(|d| n.depth > d) {
+                continue;
+            }
+            hidden_below = None;
+            while parents.last().is_some_and(|(d, _)| *d >= n.depth) {
+                parents.pop();
+            }
+            if n.role == "ScrollBar" {
+                hidden_below = Some(n.depth);
+                continue;
+            }
+            let container = matches!(n.role.as_str(), "Pane" | "Group" | "Custom") && n.name.is_empty();
+            let repeats_parent = n.role == "Text"
+                && parents
+                    .last()
+                    .is_some_and(|(_, name)| !name.is_empty() && *name == n.name);
+            if (container || repeats_parent) && is_plain(n) {
+                continue;
+            }
+            let level = parents.len();
+            parents.push((n.depth, &n.name));
+            level
+        } else {
+            usize::from(n.depth - base)
+        };
         let prefix = match item.mark.as_str() {
             "added" => "+ ",
             "changed" => "~ ",
             "context" => "· ",
             _ => "",
         };
-        out.push_str(&format!("{prefix}{indent}[{}] {}", item.token, n.role));
+        out.push_str(prefix);
+        out.push_str(&"  ".repeat(level.min(12)));
+        out.push_str(&format!("[{}] {}", item.token, n.role));
         if !n.name.is_empty() {
-            out.push_str(&format!(" {:?}", n.name));
+            out.push(' ');
+            out.push_str(&listed(&n.name));
         }
         if let Some(val) = &n.value
             && !val.is_empty()
         {
-            out.push_str(&format!(" = {:?}", val));
+            out.push_str(" = ");
+            out.push_str(&listed(val));
         }
-        if !n.actions.is_empty() {
-            out.push_str(&format!(" [{}]", n.actions.join(",")));
+        let can = |action: &str| n.actions.iter().any(|a| a == action);
+        let mut states = Vec::new();
+        // Providers report a default toggle state for controls that cannot toggle.
+        if let Some(state) = &n.toggle_state
+            && can("toggle")
+        {
+            states.push(state.as_str());
+        }
+        if n.selected == Some(true) {
+            states.push("selected");
+        }
+        if n.focused {
+            states.push("focused");
+        }
+        if !n.enabled {
+            states.push("disabled");
+        }
+        if !states.is_empty() {
+            out.push_str(&format!(" ({})", states.join(", ")));
+        }
+        // Nearly every web node can scroll into view, so listing it tells nothing.
+        let actions: Vec<&str> = n
+            .actions
+            .iter()
+            .map(String::as_str)
+            .filter(|a| *a != "scroll_into_view")
+            .collect();
+        if !actions.is_empty() {
+            out.push_str(&format!(" [{}]", actions.join(",")));
         }
         out.push('\n');
     }
@@ -607,6 +695,70 @@ mod tests {
             toggle_state: None,
             actions: vec!["invoke".into()],
         }
+    }
+
+    fn listing(nodes: Vec<UiNode>) -> String {
+        let nodes: Vec<AnnotatedNode> = nodes
+            .into_iter()
+            .map(|node| AnnotatedNode {
+                token: node.index.to_string(),
+                mark: "node".into(),
+                node,
+            })
+            .collect();
+        render_compact_nodes(&nodes)
+    }
+
+    #[test]
+    fn a_whole_listing_drops_scaffolding_and_keeps_the_nesting_of_what_is_left() {
+        let plain = |index, depth, role: &str, name: &str| UiNode {
+            actions: vec!["scroll_into_view".into()],
+            ..node(index, depth, role, name, None)
+        };
+        let text = listing(vec![
+            plain(0, 0, "Window", "App"),
+            plain(1, 1, "Pane", ""),
+            plain(2, 2, "Group", ""),
+            node(3, 3, "Button", "Save", None),
+            plain(4, 4, "Text", "Save"),
+            plain(5, 2, "ScrollBar", "Vertical"),
+            node(6, 3, "Button", "Line up", None),
+            plain(7, 1, "Text", "Ready"),
+        ]);
+        assert_eq!(
+            text,
+            "[0] Window \"App\"\n  [3] Button \"Save\" [invoke]\n  [7] Text \"Ready\"\n"
+        );
+    }
+
+    #[test]
+    fn a_repeated_label_keeps_its_own_action_or_state() {
+        let mut focused = node(2, 1, "Text", "Save", None);
+        focused.actions.clear();
+        focused.focused = true;
+        let text = listing(vec![
+            node(0, 0, "Group", "Save", None),
+            node(1, 1, "Text", "Save", None),
+            focused,
+        ]);
+        assert!(text.contains("[1] Text \"Save\" [invoke]"));
+        assert!(text.contains("[2] Text \"Save\" (focused)"));
+    }
+
+    #[test]
+    fn a_listing_shows_state_and_shortens_long_values() {
+        let mut agree = node(0, 0, "CheckBox", "Agree", None);
+        agree.actions = vec!["toggle".into()];
+        agree.toggle_state = Some("on".into());
+        agree.enabled = false;
+        // A provider default on a control that cannot toggle is not a state.
+        let mut save = node(1, 0, "Button", "Save", None);
+        save.toggle_state = Some("indeterminate".into());
+        let notes = node(2, 0, "Edit", "Notes", Some(&"é".repeat(250)));
+        let text = listing(vec![agree, save, notes]);
+        assert!(text.contains("CheckBox \"Agree\" (on, disabled) [toggle]\n"));
+        assert!(text.contains("Button \"Save\" [invoke]\n"));
+        assert!(text.contains("\"… (+50 chars)"));
     }
 
     #[test]

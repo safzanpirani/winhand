@@ -28,6 +28,15 @@ use winhand_proto::tree::{
 };
 use winhand_proto::tree::{DEFAULT_LEDGER_CAP, ElementLedger, SnapshotToken, UiNode, norm_role};
 
+/// Everything a locator can name, including controls scrolled out of view.
+fn whole_window(hwnd: u64) -> ObserveRequest {
+    ObserveRequest {
+        max_nodes: 5_000,
+        include_offscreen: true,
+        ..ObserveRequest::for_hwnd(hwnd)
+    }
+}
+
 /// Result of a Tier 1 UIA execution.
 #[derive(Debug, Clone)]
 pub struct UiaActOutcome {
@@ -294,6 +303,22 @@ impl UiaEngine {
 
     /// Attempt Tier 1 zero-focus UIA execution for `req`.
     pub fn act_tier1(&mut self, req: &ActRequest) -> Result<ResponsePayload, RpcError> {
+        match self.act_tier1_once(req) {
+            // Only a token promises the element of one observation. A locator names a control, so
+            // when the window changed under the snapshot, look the control up again. A stale
+            // target is refused before anything is done to it, so this cannot act twice.
+            Err(e)
+                if e.code == ErrorCode::StaleToken
+                    && matches!(req.target, ElementTarget::Locator { .. }) =>
+            {
+                self.observe(&whole_window(req.hwnd))?;
+                self.act_tier1_once(req)
+            }
+            result => result,
+        }
+    }
+
+    fn act_tier1_once(&mut self, req: &ActRequest) -> Result<ResponsePayload, RpcError> {
         #[cfg(windows)]
         {
             if crate::dpi::is_window_hung(req.hwnd) {
@@ -304,14 +329,21 @@ impl UiaEngine {
                 .retryable(true));
             }
 
-            // A locator searches the latest snapshot: take one instead of failing without it.
-            if matches!(req.target, ElementTarget::Locator { .. })
-                && self.ledger.latest(req.hwnd).is_none()
-            {
-                self.observe(&ObserveRequest::for_hwnd(req.hwnd))?;
+            // A locator searches the latest snapshot. Without one, or when it holds no match (it
+            // may be old, partial or limited to what is on screen), read the whole window once.
+            let by_locator = matches!(req.target, ElementTarget::Locator { .. });
+            let had_snapshot = self.ledger.latest(req.hwnd).is_some();
+            if by_locator && !had_snapshot {
+                self.observe(&whole_window(req.hwnd))?;
             }
             let (resolved_node, refound) =
-                self.resolve_target_node(req, req.refind_stale_tokens)?;
+                match self.resolve_target_node(req, req.refind_stale_tokens) {
+                    Err(e) if by_locator && had_snapshot && e.code == ErrorCode::NotFound => {
+                        self.observe(&whole_window(req.hwnd))?;
+                        self.resolve_target_node(req, req.refind_stale_tokens)?
+                    }
+                    resolved => resolved?,
+                };
             let rect = resolved_node.as_ref().map(|n| n.rect);
 
             if matches!(req.kind, ActionKind::Locate)
@@ -489,19 +521,27 @@ impl UiaEngine {
                         "no cached snapshot for window; call observe first",
                     )
                 })?;
-                let matches: Vec<&UiNode> = latest
-                    .nodes
-                    .iter()
-                    .filter(|n| {
-                        automation_id
-                            .as_deref()
-                            .is_none_or(|id| n.automation_id.as_deref() == Some(id))
-                            && role
+                let matching = |same_name: &dyn Fn(&str, &str) -> bool| -> Vec<&UiNode> {
+                    latest
+                        .nodes
+                        .iter()
+                        .filter(|n| {
+                            automation_id
                                 .as_deref()
-                                .is_none_or(|r| norm_role(&n.role) == norm_role(r))
-                            && name.as_deref().is_none_or(|nm| n.name == nm)
-                    })
-                    .collect();
+                                .is_none_or(|id| n.automation_id.as_deref() == Some(id))
+                                && role
+                                    .as_deref()
+                                    .is_none_or(|r| norm_role(&n.role) == norm_role(r))
+                                && name.as_deref().is_none_or(|nm| same_name(&n.name, nm))
+                        })
+                        .collect()
+                };
+                let mut matches = matching(&|a, b| a == b);
+                if matches.is_empty() {
+                    matches =
+                        matching(&|a, b| a.trim().to_lowercase() == b.trim().to_lowercase());
+                }
+                // A cached offscreen flag can change before dispatch. Never use it to break a tie.
                 match matches.len() {
                     0 => {
                         // Rank names of same-role elements when the role exists in the window.
@@ -538,6 +578,24 @@ impl UiaEngine {
                     n => Err(RpcError::new(
                         ErrorCode::AmbiguousTarget,
                         format!("locator matched {n} elements; narrow role/name/automation_id"),
+                    )
+                    .hint("act on one candidate by its token")
+                    .candidates(
+                        matches
+                            .iter()
+                            .take(winhand_proto::protocol::MAX_CANDIDATES)
+                            .map(|m| {
+                                let center = m.rect.center();
+                                format!(
+                                    "{} {} {:?} at {},{}",
+                                    SnapshotToken::new(latest.epoch, m.index).format(),
+                                    m.role,
+                                    m.name,
+                                    center.x,
+                                    center.y
+                                )
+                            })
+                            .collect(),
                     )),
                 }
             }
@@ -571,6 +629,7 @@ impl UiaEngine {
             UIA_NamePropertyId,
             UIA_BoundingRectanglePropertyId,
             UIA_ValueValuePropertyId,
+            UIA_ValueIsReadOnlyPropertyId,
             UIA_ToggleToggleStatePropertyId,
             UIA_SelectionItemIsSelectedPropertyId,
             UIA_IsInvokePatternAvailablePropertyId,
@@ -671,12 +730,20 @@ impl UiaEngine {
         hwnd: u64,
     ) -> Result<windows::Win32::UI::Accessibility::IUIAutomationElement, RpcError> {
         use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::Accessibility::UIA_E_TIMEOUT;
 
         let win_hwnd = HWND(hwnd as usize as *mut _);
         let mut last_err = String::new();
         for attempt in 0..3 {
             match unsafe { self.automation.ElementFromHandle(win_hwnd) } {
                 Ok(elem) => return Ok(elem),
+                // The app did not answer within UIA's own timeout; asking again only waits longer.
+                Err(e) if e.code().0 as u32 == UIA_E_TIMEOUT => {
+                    return Err(RpcError::new(
+                        ErrorCode::ProviderHung,
+                        format!("window 0x{hwnd:x} is not answering UI Automation"),
+                    ));
+                }
                 Err(e) => last_err = format!("ElementFromHandle: {e}"),
             }
             if attempt < 2 {
@@ -885,6 +952,7 @@ impl UiaEngine {
     /// role/name/automation id (RuntimeIds can be reused after an element is destroyed).
     /// Without one: the candidate must be the unique identity match whose current bounds still
     /// cover the recorded element's center, so a lookalike elsewhere in the window never matches.
+    /// An element recorded without bounds has only its identity, which must then be unique.
     fn find_live_element_for_node(
         &self,
         hwnd: u64,
@@ -929,19 +997,16 @@ impl UiaEngine {
                 )
             })?;
         let len = unsafe { candidates.Length() }.unwrap_or(0);
-        if node.runtime_id.is_empty() && node.rect.is_empty() {
-            return Err(RpcError::new(
-                ErrorCode::StaleToken,
-                "element has neither a RuntimeId nor recorded bounds, so its identity cannot be verified; observe again",
-            ));
-        }
+        // A list row scrolled out of view may have neither a RuntimeId nor bounds. It then has to
+        // be the only element of its role, name and automation id in the window.
+        let placed = !node.rect.is_empty();
         let recorded_center = node.rect.center();
 
         let mut verified: Vec<IUIAutomationElement> = Vec::new();
         for i in 0..len {
-            let Ok(cand) = (unsafe { candidates.GetElement(i) }) else {
-                continue;
-            };
+            let cand = unsafe { candidates.GetElement(i) }.map_err(|e| {
+                RpcError::new(ErrorCode::StaleToken, format!("cannot verify all candidates: {e}"))
+            })?;
             let cand_node = extract_cached_node(&cand, 0, 0);
             let same_identity = norm_role(&cand_node.role) == norm_role(&node.role)
                 && cand_node.name == node.name
@@ -958,7 +1023,7 @@ impl UiaEngine {
                     "element RuntimeId was reused by a different control; observe again",
                 ));
             }
-            let still_in_place = cand_node.rect.contains(recorded_center);
+            let still_in_place = !placed || cand_node.rect.contains(recorded_center);
             if same_identity && still_in_place {
                 verified.push(cand);
             }
@@ -998,6 +1063,23 @@ impl UiaEngine {
             let _ = unsafe { virt.Realize() };
         }
 
+        if matches!(
+            kind,
+            ActionKind::Invoke
+                | ActionKind::SetValue { .. }
+                | ActionKind::Toggle
+                | ActionKind::Select
+                | ActionKind::Expand
+                | ActionKind::Collapse
+                | ActionKind::SetRangeValue { .. }
+        ) && unsafe { elem.CurrentIsEnabled() }.is_ok_and(|enabled| !enabled.as_bool())
+        {
+            return Err(RpcError::new(
+                ErrorCode::InvalidRequest,
+                format!("{} {:?} is disabled", node.role, node.name),
+            ));
+        }
+
         match kind {
             ActionKind::Locate => {
                 let live = unsafe { elem.CurrentBoundingRectangle() }.map_err(|e| {
@@ -1029,21 +1111,12 @@ impl UiaEngine {
                 })
             }
             ActionKind::Invoke => {
-                let pat: IUIAutomationInvokePattern =
-                    unsafe { elem.GetCurrentPatternAs(UIA_InvokePatternId) }.map_err(|e| {
-                        RpcError::new(
-                            ErrorCode::Unsupported,
-                            format!("InvokePattern unavailable: {e}"),
-                        )
-                    })?;
-                unsafe { pat.Invoke() }.map_err(|e| {
-                    RpcError::new(ErrorCode::Internal, format!("Invoke failed: {e}"))
-                })?;
+                let (tier, done) = press(hwnd, &elem)?;
                 Ok(UiaActOutcome {
-                    tier_used: "tier1_uia_invoke".into(),
+                    tier_used: tier.into(),
                     resolved_rect: rect,
                     refound,
-                    detail: format!("invoked {:?}", node.name),
+                    detail: format!("{done} {:?}", node.name),
                     focus_verified: false,
                 })
             }
@@ -1229,6 +1302,172 @@ impl UiaEngine {
     }
 }
 
+/// How long a control may take to handle a press before the act answers without it.
+#[cfg(windows)]
+const PRESS_WAIT: std::time::Duration = std::time::Duration::from_millis(1_500);
+
+/// Run a UIA pattern call that enters the app's own handler. A handler that opens a modal dialog
+/// returns only when the dialog closes. An outstanding call has an unknown outcome, not success:
+/// stop the default batch and never try a foreground click in its place.
+#[cfg(windows)]
+fn call_handler<P: Send + 'static>(
+    hwnd: u64,
+    pattern: P,
+    call: fn(&P) -> windows::core::Result<()>,
+) -> Result<(), RpcError> {
+    use std::sync::{Mutex, mpsc};
+    use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+    use windows::Win32::UI::Accessibility::UIA_E_ELEMENTNOTENABLED;
+
+    // Keep modal windows usable, but bound the number of stuck providers in this worker.
+    static ACTIVE: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+    struct Slot(u64);
+    impl Drop for Slot {
+        fn drop(&mut self) {
+            ACTIVE.lock().unwrap().retain(|w| *w != self.0);
+        }
+    }
+    let mut active = ACTIVE.lock().unwrap();
+    if active.contains(&hwnd) || active.len() >= 8 {
+        return Err(RpcError::new(ErrorCode::ProviderHung, "a previous press is still pending; no new press sent")
+            .retryable(false).hint("inspect the open windows for a dialog"));
+    }
+    active.push(hwnd);
+    drop(active);
+    let slot = Slot(hwnd);
+    // Hand off the interface only after COM initialization. If startup fails the caller releases it.
+    let start = std::time::Instant::now();
+    let (ready, init) = mpsc::channel();
+    let (submit, incoming) = mpsc::channel();
+    let (tx, rx) = mpsc::channel();
+    std::thread::Builder::new().spawn(move || {
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let _ = ready.send(hr);
+        if hr.is_err() {
+            return;
+        }
+        let _com = ComApartment;
+        let Ok(pattern) = incoming.recv() else { return };
+        let result = call(&pattern).map_err(|e| {
+            if e.code().0 as u32 == UIA_E_ELEMENTNOTENABLED {
+                return RpcError::new(ErrorCode::InvalidRequest, "the control or its window is disabled")
+                    .hint("an open dialog disables its owner: list windows and answer the dialog first");
+            }
+            RpcError::new(ErrorCode::Internal, format!("the control refused the press: {e}")).retryable(false)
+        });
+        drop(slot);
+        let _ = tx.send(result);
+    }).map_err(|e| RpcError::new(ErrorCode::Internal, format!("cannot start press thread: {e}")))?;
+    let hr = init.recv_timeout(PRESS_WAIT).map_err(|_| {
+        RpcError::new(ErrorCode::Timeout, "press thread did not start; no press sent")
+    })?;
+    if hr.is_err() {
+        return Err(RpcError::new(ErrorCode::Internal, format!("press COM initialization failed: {hr:?}")));
+    }
+    let _ = submit.send(pattern);
+    rx.recv_timeout(PRESS_WAIT.saturating_sub(start.elapsed())).map_err(|_| {
+        RpcError::new(ErrorCode::Timeout, "press outcome unknown; the handler did not return")
+            .retryable(false).hint("inspect the window and any open dialog before sending more input")
+    })?
+}
+
+/// A UIA pattern used from another thread of the same multithreaded apartment.
+#[cfg(windows)]
+struct MtaPattern<T>(T);
+
+// SAFETY: Only these UIA client interfaces cross threads, within the process MTA.
+#[cfg(windows)]
+const _: () = {
+    use windows::Win32::UI::Accessibility::*;
+    unsafe impl Send for MtaPattern<IUIAutomationInvokePattern> {}
+    unsafe impl Send for MtaPattern<IUIAutomationTogglePattern> {}
+    unsafe impl Send for MtaPattern<IUIAutomationSelectionItemPattern> {}
+    unsafe impl Send for MtaPattern<IUIAutomationExpandCollapsePattern> {}
+    unsafe impl Send for MtaPattern<IUIAutomationLegacyIAccessiblePattern> {}
+};
+
+/// Press a control the way a click would: its Invoke pattern, or else the one thing the control
+/// does (toggle, select, open or close, its accessible default action).
+/// Returns the tier and the verb for the receipt.
+#[cfg(windows)]
+fn press(
+    window: u64,
+    elem: &windows::Win32::UI::Accessibility::IUIAutomationElement,
+) -> Result<(&'static str, &'static str), RpcError> {
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::Accessibility::*;
+    use windows::Win32::UI::WindowsAndMessaging::{BM_CLICK, GA_ROOTOWNER, GetAncestor, GetClassNameW, PostMessageW};
+
+    // Win32's own button provider runs the click handler inside the UIA call. If that opens a
+    // dialog, UIA stops answering for the whole app until the dialog closes, so post the click.
+    if let Ok(hwnd) = unsafe { elem.CurrentNativeWindowHandle() }
+        && !hwnd.is_invalid()
+    {
+        let mut buf = [0u16; 128];
+        let len = unsafe { GetClassNameW(hwnd, &mut buf) } as usize;
+        let class = String::from_utf16_lossy(&buf[..len]).to_ascii_lowercase();
+        if class == "button" || class.starts_with("windowsforms10.button.") {
+            // UIA lists an owned dialog under its owner, so compare owners, not parents.
+            let root_owner = |w| unsafe { GetAncestor(w, GA_ROOTOWNER) };
+            if root_owner(hwnd) != root_owner(HWND(window as usize as *mut _)) {
+                return Err(RpcError::new(ErrorCode::StaleToken, "button is not in the target window"));
+            }
+            unsafe { PostMessageW(Some(hwnd), BM_CLICK, WPARAM(0), LPARAM(0)) }.map_err(|e| {
+                RpcError::new(ErrorCode::Internal, format!("could not post the click: {e}"))
+            })?;
+            return Ok(("tier1_button_click", "posted click to"));
+        }
+    }
+
+    if let Ok(p) = unsafe {
+        elem.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+    } {
+        call_handler(window, MtaPattern(p), |p| unsafe { p.0.Invoke() })?;
+        return Ok(("tier1_uia_invoke", "invoked"));
+    }
+    if let Ok(p) = unsafe {
+        elem.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
+    } {
+        call_handler(window, MtaPattern(p), |p| unsafe { p.0.Toggle() })?;
+        return Ok(("tier1_uia_toggle", "toggled"));
+    }
+    if let Ok(p) = unsafe {
+        elem.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
+    } {
+        call_handler(window, MtaPattern(p), |p| unsafe { p.0.Select() })?;
+        return Ok(("tier1_uia_select", "selected"));
+    }
+    if let Ok(p) = unsafe {
+        elem.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(
+            UIA_ExpandCollapsePatternId,
+        )
+    } {
+        let open = unsafe { p.CurrentExpandCollapseState() }
+            .is_ok_and(|state| state == ExpandCollapseState_Expanded);
+        if open {
+            call_handler(window, MtaPattern(p), |p| unsafe { p.0.Collapse() })?;
+        } else {
+            call_handler(window, MtaPattern(p), |p| unsafe { p.0.Expand() })?;
+        }
+        let verb = if open { "closed" } else { "opened" };
+        return Ok(("tier1_uia_expand_collapse", verb));
+    }
+    if let Ok(p) = unsafe {
+        elem.GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(
+            UIA_LegacyIAccessiblePatternId,
+        )
+    } && unsafe { p.CurrentDefaultAction() }.is_ok_and(|action| !action.is_empty())
+    {
+        call_handler(window, MtaPattern(p), |p| unsafe { p.0.DoDefaultAction() })?;
+        return Ok(("tier1_default_action", "pressed"));
+    }
+    Err(RpcError::new(
+        ErrorCode::Unsupported,
+        "the control has no action to press",
+    )
+    .hint("click its position in a window capture instead"))
+}
+
 #[cfg(windows)]
 fn read_runtime_id(elem: &windows::Win32::UI::Accessibility::IUIAutomationElement) -> Vec<i32> {
     use windows::Win32::System::Ole::{
@@ -1312,7 +1551,9 @@ fn extract_cached_node(
     if cached_bool_prop(elem, UIA_IsInvokePatternAvailablePropertyId) == Some(true) {
         actions.push("invoke".into());
     }
-    if cached_bool_prop(elem, UIA_IsValuePatternAvailablePropertyId) == Some(true) {
+    if cached_bool_prop(elem, UIA_IsValuePatternAvailablePropertyId) == Some(true)
+        && cached_bool_prop(elem, UIA_ValueIsReadOnlyPropertyId) != Some(true)
+    {
         actions.push("set_value".into());
     }
     if cached_bool_prop(elem, UIA_IsSelectionItemPatternAvailablePropertyId) == Some(true) {

@@ -976,13 +976,15 @@ impl Supervisor {
         let hwnd = self.resolve_reachable(act.hwnd, act.window.as_ref(), others)?;
         let target = match &act.target {
             ElementTarget::Point { x, y, expect_frame } => {
-                let frame = winhand_win::dpi::window_visible_rect(hwnd).ok_or_else(|| {
+                // Use the same origin we will verify under the input lock, even if the window
+                // moves away and back while this request waits for the lock.
+                let frame = expect_frame.or_else(|| winhand_win::dpi::window_visible_rect(hwnd)).ok_or_else(|| {
                     RpcError::new(
                         ErrorCode::NotFound,
                         format!("could not read the bounds of window 0x{hwnd:x}"),
                     )
                 })?;
-                // The frame is checked again under the input lock, right before injection.
+                // The capture frame is checked under the input lock, right before injection.
                 ElementTarget::Point {
                     x: frame.x.saturating_add(*x),
                     y: frame.y.saturating_add(*y),
@@ -1639,6 +1641,9 @@ impl Supervisor {
                 title: Some(w.title.clone()),
                 process_name: Some(w.process_name.clone()),
             };
+        // A launcher (conhost, cmd, a stub exe) hands over to another process, whose window this
+        // cannot tie to `path`. After a grace period report it, but never as verified.
+        let settle = Instant::now() + Duration::from_secs(3);
         loop {
             let windows = winhand_win::dpi::enumerate_windows(false)
                 .map_err(|e| RpcError::new(ErrorCode::Internal, e))?;
@@ -1656,6 +1661,12 @@ impl Supervisor {
             };
             if let Some(w) = found {
                 return Ok(launched(w, true));
+            }
+            if step.wait_window.is_none()
+                && Instant::now() >= settle
+                && let Some(w) = windows.iter().find(|w| !before.contains(&w.hwnd))
+            {
+                return Ok(launched(w, false));
             }
             if Instant::now() >= deadline {
                 let Some(sel) = &step.wait_window else {
