@@ -168,6 +168,51 @@ pub fn shell_launch(path: &str, args: &[String]) -> Result<Option<u32>, RpcError
     }
 }
 
+/// A URI can have slashes without `://` (e.g. `file:/C:/notes.txt`). A drive is not a scheme.
+#[cfg(any(windows, test))]
+fn shell_name(path: &str) -> bool {
+    path.split_once(':').is_some_and(|(prefix, _)| {
+        prefix.len() != 1 && !prefix.contains(['\\', '/'])
+    })
+}
+
+/// Whether the shell can find `path`: an existing full path, or a bare name on the search path
+/// or in App Paths. URLs and shell names (anything with another `:`) are left to the shell.
+#[cfg(windows)]
+fn can_start(path: &str) -> bool {
+    use windows::Win32::Storage::FileSystem::SearchPathW;
+    use windows::Win32::System::Registry::{
+        HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_ANY, RegGetValueW,
+    };
+    use windows::core::{HSTRING, PCWSTR, w};
+
+    if shell_name(path) {
+        return true;
+    }
+    if path.contains(['\\', '/']) {
+        let file = std::path::Path::new(path);
+        return path.contains('%') || file.exists()
+            || (file.extension().is_none() && file.with_extension("exe").is_file());
+    }
+    if path.contains(':') {
+        return true;
+    }
+    let found = unsafe {
+        SearchPathW(PCWSTR::null(), &HSTRING::from(path), w!(".exe"), None, None)
+    };
+    let exe = if path.contains('.') { path.to_string() } else { format!("{path}.exe") };
+    let key = HSTRING::from(format!(
+        r"Software\Microsoft\Windows\CurrentVersion\App Paths\{exe}"
+    ));
+    found != 0
+        || [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE].into_iter().any(|root| {
+            unsafe {
+                RegGetValueW(root, &key, PCWSTR::null(), RRF_RT_ANY, None, None, None)
+            }
+            .is_ok()
+        })
+}
+
 /// Start `path` with `args` through the desktop Explorer's `IShellDispatch2::ShellExecute`, so
 /// it runs with the signed-in user's normal (medium-integrity) token even when this process is
 /// elevated. Same lookup as [`shell_launch`] (App Paths, documents, URLs); no process id.
@@ -191,6 +236,13 @@ pub fn shell_launch_as_user(path: &str, args: &[String]) -> Result<(), RpcError>
             GetShellWindow, GetWindowThreadProcessId, SW_SHOWNORMAL,
         };
         use windows::core::{BSTR, Interface};
+
+        // Explorer answers a missing program with a modal error box on the person's screen and
+        // holds this call until someone closes it.
+        if !can_start(path) {
+            return Err(RpcError::new(ErrorCode::NotFound, format!("{path:?} was not found"))
+                .hint("pass a full path, a name registered in App Paths (e.g. chrome.exe), a document or a URL"));
+        }
 
         let window_pid = |hwnd: HWND| {
             let mut pid = 0u32;
@@ -329,6 +381,16 @@ mod tests {
 
     fn s(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn shell_names_are_not_drive_paths() {
+        for name in ["file:/C:/notes.txt", "mailto:a@example.org?body=a/b", r"Shell:AppsFolder\app"] {
+            assert!(super::shell_name(name));
+        }
+        for file in [r"C:\missing.exe", "C:/missing.exe", r".\app.exe", "chrome"] {
+            assert!(!super::shell_name(file));
+        }
     }
 
     #[test]

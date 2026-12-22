@@ -1,7 +1,7 @@
 //! Element ledger, opaque snapshot tokens (`s{epoch:08x}:{index}`), structural parent-path
 //! incremental diffs, `--context` ancestor projection, and one-shot stale-token refind.
 
-use crate::geometry::Rect;
+use crate::geometry::{Point, Rect};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -554,6 +554,68 @@ pub fn project_context(
         .collect()
 }
 
+/// What a click at an element does, by role.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PointRole {
+    /// Pressing it through UI Automation does what a click on it does.
+    Control,
+    /// Decoration inside a control: the click belongs to its parent.
+    Inside,
+    /// A click means something else here (a caret, a drag, the page).
+    Other,
+}
+
+#[must_use]
+pub fn point_role(role: &str) -> PointRole {
+    match role {
+        "Button" | "CheckBox" | "RadioButton" | "Hyperlink" | "MenuItem" | "TabItem"
+        | "ListItem" | "TreeItem" | "SplitButton" => PointRole::Control,
+        "Text" | "Image" | "Group" | "Pane" | "Custom" => PointRole::Inside,
+        _ => PointRole::Other,
+    }
+}
+
+/// The pressable control at `point` when every element there is nested in the one before it.
+/// `None` when two separate elements share the point, or when nothing there can be pressed.
+#[must_use]
+pub fn nested_control_at(nodes: &[UiNode], point: Point) -> Option<&UiNode> {
+    let mut chain: Vec<&UiNode> = Vec::new();
+    // Shallowest depth seen since the last element of the chain.
+    let mut since = u16::MAX;
+    for node in nodes {
+        since = since.min(node.depth);
+        if node.rect.is_empty() || !node.rect.contains(point) {
+            continue;
+        }
+        if chain.last().is_some_and(|last| since <= last.depth) {
+            return None;
+        }
+        chain.push(node);
+        since = u16::MAX;
+    }
+    for node in chain.into_iter().rev() {
+        match point_role(&node.role) {
+            PointRole::Control => return Some(node),
+            PointRole::Inside => {}
+            PointRole::Other => return None,
+        }
+    }
+    None
+}
+
+/// Whether a Chromium window has not built its page's tree yet: hardly any nodes and an empty
+/// Document, or no Document at all in a window that should have one (`expects_page`).
+#[must_use]
+pub fn is_unbuilt_page(nodes: &[UiNode], expects_page: bool) -> bool {
+    let mut documents = nodes.iter().enumerate().filter(|(_, n)| n.role == "Document").peekable();
+    nodes.len() <= 32
+        && if documents.peek().is_none() {
+            expects_page
+        } else {
+            documents.all(|(i, d)| nodes.get(i + 1).is_none_or(|next| next.depth <= d.depth))
+        }
+}
+
 /// Longest name or value printed in a listing; the rest stays available through `nodes`.
 const MAX_LISTED_CHARS: usize = 200;
 
@@ -695,6 +757,41 @@ mod tests {
             toggle_state: None,
             actions: vec!["invoke".into()],
         }
+    }
+
+    fn at(index: usize, depth: u16, role: &str, rect: (i32, i32, i32, i32)) -> UiNode {
+        UiNode {
+            rect: Rect::new(rect.0, rect.1, rect.2, rect.3),
+            ..node(index, depth, role, "", None)
+        }
+    }
+
+    #[test]
+    fn a_point_presses_the_control_around_it_unless_something_else_is_there() {
+        let window = at(0, 0, "Window", (0, 0, 400, 300));
+        let button = at(1, 1, "Button", (10, 10, 100, 30));
+        let icon = at(2, 2, "Image", (12, 12, 16, 16));
+        let field = at(3, 1, "Edit", (10, 60, 100, 30));
+        let nodes = vec![window.clone(), button.clone(), icon.clone(), field];
+        let hit = |nodes: &[UiNode], x, y| nested_control_at(nodes, Point::new(x, y)).map(|n| n.index);
+        assert_eq!(hit(&nodes, 15, 15), Some(1));
+        assert_eq!(hit(&nodes, 20, 70), None, "a field needs a caret, not a press");
+        assert_eq!(hit(&nodes, 300, 200), None);
+        // A panel drawn over the button is a separate element at the same point.
+        let covered = vec![window, button, icon, at(3, 1, "Pane", (0, 0, 200, 200))];
+        assert_eq!(hit(&covered, 15, 15), None);
+        assert_eq!(hit(&covered, 80, 30), None);
+    }
+
+    #[test]
+    fn an_empty_document_is_an_unbuilt_page_and_a_small_page_is_not() {
+        let window = at(0, 0, "Window", (0, 0, 9, 9));
+        let document = at(1, 1, "Document", (0, 0, 9, 9));
+        let button = at(2, 2, "Button", (0, 0, 9, 9));
+        assert!(is_unbuilt_page(&[window.clone(), document.clone()], true));
+        assert!(!is_unbuilt_page(&[window.clone(), document, button.clone()], true));
+        assert!(is_unbuilt_page(std::slice::from_ref(&window), true));
+        assert!(!is_unbuilt_page(&[window, button], false), "a menu has no page");
     }
 
     fn listing(nodes: Vec<UiNode>) -> String {

@@ -224,7 +224,8 @@ pub fn verify_window_foreground(hwnd: u64) -> Result<(), RpcError> {
                 "target window 0x{hwnd:x} is not foreground (foreground=0x{:x}); refusing Tier 2 input",
                 fg.0 as usize
             ),
-        ))
+        )
+        .hint("this needs the real mouse or keyboard: batch a focus_window step before it"))
     }
     #[cfg(not(windows))]
     {

@@ -1126,6 +1126,34 @@ impl Supervisor {
                 | ActionKind::Scroll { .. }
         );
 
+        // Keep window moves out of point resolution, and hold the lock through a keyboard fallback.
+        let targeted_type = matches!(act.kind, ActionKind::TypeText { .. })
+            && matches!(act.target, ElementTarget::Token { .. } | ElementTarget::Locator { .. });
+        let point_press = matches!(act.kind, ActionKind::Invoke)
+            && matches!(act.target, ElementTarget::Point { .. });
+        let _target_guard = if targeted_type || point_press {
+            self.foreground_guard(fg_held, deadline)?
+        } else {
+            None
+        };
+        let mut type_target = None;
+        if targeted_type {
+            let insert = RequestEnvelope {
+                id: req_id,
+                deadline_ms: None,
+                op: RequestOp::Act(act.clone()),
+            };
+            match self.call_worker(&insert, true, deadline)? {
+                ResponseEnvelope { ok: true, result: Some(ResponsePayload::PasteTarget { runtime_id, point }), .. } => {
+                    type_target = Some((runtime_id, point));
+                }
+                ResponseEnvelope { ok: true, result: Some(payload @ ResponsePayload::Act { .. }), .. } => return Ok(payload),
+                ResponseEnvelope { ok: false, error: Some(e), .. } if e.code == ErrorCode::Unsupported => {}
+                ResponseEnvelope { error: Some(e), .. } => return Err(e),
+                _ => return Err(RpcError::new(ErrorCode::Internal, "invalid worker reply to type_text").retryable(false)),
+            }
+        }
+
         let paste = matches!(act.kind, ActionKind::PasteText { .. });
         let may_paste = paste || (act.foreground_fallback && matches!(act.kind, ActionKind::SetValue { .. }));
         // Hold the lock from the initial resolution through Enter. Other clients
@@ -1205,7 +1233,7 @@ impl Supervisor {
 
         // Everything below is foreground input: take the lock before resolving the target, so
         // the resolution and the input happen without another client's input in between.
-        let _fg_guard = self.foreground_guard(fg_held || may_paste, deadline)?;
+        let _fg_guard = self.foreground_guard(fg_held || may_paste || targeted_type || point_press, deadline)?;
 
         // Pointer actions and the semantic fallback need a point: either the explicit point, or
         // the element's live center from an exact identity match. Never a fuzzy guess.
@@ -1238,12 +1266,36 @@ impl Supervisor {
                     .hint("click the point first, then type without a target"));
                 }
                 _ => {
-                    if !self.locate_target(req_id, act, deadline)?.1 {
+                    // A click can replace a field with another bearing the same label. Check the
+                    // original identity, not a fresh locator match, whenever UIA supplied one.
+                    let locate = || match &type_target {
+                        Some((id, point)) => match self.paste_focused(req_id, deadline, id) {
+                            Ok(focused) => Ok((*point, focused)),
+                            Err(e) if e.code == ErrorCode::FocusNotVerified => Ok((*point, false)),
+                            Err(e) => Err(e),
+                        },
+                        None => self.locate_target(req_id, act, deadline),
+                    };
+                    let (center, mut focused) = locate()?;
+                    if !focused && targeted_type && act.foreground_fallback {
+                        // Click into the field, then wait for the app to give it the keyboard.
+                        let click = Some((MouseButton::Left, 1));
+                        ensure_before(deadline, true, "clicking the field")?;
+                        send_mouse(act.hwnd, center, click, &self.monitor, act.human_pause_ms)?;
+                        for _ in 0..5 {
+                            focused = locate().map_err(|e| e.retryable(false))?.1;
+                            if focused {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
+                    }
+                    if !focused {
                         return Err(RpcError::new(
                             ErrorCode::FocusNotVerified,
                             "the target element does not have keyboard focus; nothing was typed",
                         )
-                        .retryable(true)
+                        .retryable(!(targeted_type && act.foreground_fallback))
                         .hint("click the element first (a click act on it), then type"));
                     }
                 }
@@ -2013,6 +2065,29 @@ mod tests {
         let token = read_token_file(&tok_path).unwrap();
         assert_ne!(token, "stale-token");
         (sup, dir, token)
+    }
+
+    #[test]
+    fn an_unfocused_hotkey_target_never_gets_a_fallback_click() {
+        let (sup, dir, _) = test_supervisor("hotkey-no-click");
+        let (tx, rx) = mpsc::channel::<InProcessJob>();
+        *sup.worker.lock().unwrap() = Some(WorkerBackend::InProcess(InProcessWorker { tx }));
+        let worker = std::thread::spawn(move || {
+            let job = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            let reply = ResponsePayload::Act {
+                tier_used: "tier1_locate".into(),
+                resolved_point: Some(Point::new(1, 1)),
+                refound: false,
+                detail: String::new(),
+                focus_verified: false,
+            };
+            job.reply_tx.send(ResponseEnvelope::ok(job.req.id, 0, reply)).unwrap();
+        });
+        let act = serde_json::from_str(r#"{"target":{"by":"locator","name":"Save"},"kind":{"action":"hotkey","keys":["Enter"]},"foreground_fallback":true}"#).unwrap();
+        let err = sup.execute_act(1, &act, Instant::now() + Duration::from_secs(2), false).unwrap_err();
+        assert_eq!(err.code, ErrorCode::FocusNotVerified);
+        worker.join().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

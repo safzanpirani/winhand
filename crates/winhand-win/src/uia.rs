@@ -15,6 +15,8 @@
 
 #[cfg(windows)]
 use winhand_proto::bad_uia::AccessibilityStrategy;
+#[cfg(windows)]
+use winhand_proto::geometry::Point;
 use winhand_proto::geometry::Rect;
 use winhand_proto::protocol::{
     ActRequest, ElementTarget, ErrorCode, FindRequest, ObserveRequest, ResponsePayload, RpcError,
@@ -24,7 +26,8 @@ use winhand_proto::protocol::{ActionKind, WindowStateOp};
 use winhand_proto::select::name_candidates;
 #[cfg(windows)]
 use winhand_proto::tree::{
-    AnnotatedNode, ObserveScope, diff_snapshots, project_context, render_compact_nodes,
+    AnnotatedNode, ObserveScope, PointRole, diff_snapshots, is_unbuilt_page, nested_control_at,
+    point_role, project_context, render_compact_nodes,
 };
 use winhand_proto::tree::{DEFAULT_LEDGER_CAP, ElementLedger, SnapshotToken, UiNode, norm_role};
 
@@ -92,7 +95,7 @@ impl UiaEngine {
             };
             use windows::Win32::UI::Accessibility::{
                 CUIAutomation, CUIAutomation8, CoalesceEventsOptions_Enabled,
-                ConnectionRecoveryBehaviorOptions_Enabled, IUIAutomation, IUIAutomation6,
+                ConnectionRecoveryBehaviorOptions_Enabled, IUIAutomation, IUIAutomation2, IUIAutomation6,
             };
             use windows::core::Interface;
 
@@ -120,6 +123,14 @@ impl UiaEngine {
                 })?,
             };
 
+            if let Ok(uia2) = automation.cast::<IUIAutomation2>() {
+                // By default every pattern call first focuses its target, which raises the window
+                // over whatever the person is doing. Focus is moved only where an act asks for it.
+                let _ = unsafe { uia2.SetAutoSetFocus(false) };
+                let _ = unsafe { uia2.SetConnectionTimeout(2_000) };
+                // Answer before the supervisor's hard deadline kills this worker.
+                let _ = unsafe { uia2.SetTransactionTimeout(5_000) };
+            }
             if let Ok(uia6) = automation.cast::<IUIAutomation6>() {
                 let _ = unsafe { uia6.SetCoalesceEvents(CoalesceEventsOptions_Enabled) };
                 let _ = unsafe {
@@ -168,7 +179,26 @@ impl UiaEngine {
                 traverse_document: req.traverse_document,
             };
 
-            let (title, pid, strategy, truncated, nodes) = self.walk_window_cached(req, scope)?;
+            let mut walked = self.walk_window_cached(req, scope)?;
+            // The first read of a Chromium window only starts its accessibility build and returns
+            // an empty page. Give the page a moment instead of reporting it as empty.
+            if walked.2 == AccessibilityStrategy::ChromiumDocumentBoundary
+                && scope.traverse_document
+                && !walked.3
+                && self.ledger.latest(req.hwnd).is_none_or(|prev| {
+                    prev.pid != walked.1 || !prev.scope.traverse_document
+                })
+            {
+                let until = std::time::Instant::now() + PAGE_WAIT;
+                while !walked.3 && is_unbuilt_page(&walked.4, is_unowned(req.hwnd)) {
+                    if std::time::Instant::now() >= until {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    walked = self.walk_window_cached(req, scope)?;
+                }
+            }
+            let (title, pid, strategy, truncated, nodes) = walked;
             let total_nodes = nodes.len();
             let (snap, prev) =
                 self.ledger
@@ -329,6 +359,14 @@ impl UiaEngine {
                 .retryable(true));
             }
 
+            if let (ActionKind::Invoke, ElementTarget::Point { x, y, expect_frame }) =
+                (&req.kind, &req.target)
+            {
+                return self
+                    .press_at(req.hwnd, Point::new(*x, *y), *expect_frame)
+                    .map(UiaActOutcome::into_payload);
+            }
+
             // A locator searches the latest snapshot. Without one, or when it holds no match (it
             // may be old, partial or limited to what is on screen), read the whole window once.
             let by_locator = matches!(req.target, ElementTarget::Locator { .. });
@@ -361,7 +399,6 @@ impl UiaEngine {
             match &req.kind {
                 ActionKind::Click { .. }
                 | ActionKind::Move
-                | ActionKind::TypeText { .. }
                 | ActionKind::Hotkey { .. }
                 | ActionKind::Scroll { .. } => {
                     return Err(RpcError::new(
@@ -385,7 +422,9 @@ impl UiaEngine {
             if !matches!(req.kind, ActionKind::PasteText { .. }) {
                 match execute(&req.kind) {
                     Err(e) if req.foreground_fallback
-                        && matches!(req.kind, ActionKind::SetValue { .. })
+                        && (matches!(req.kind, ActionKind::SetValue { .. })
+                            || (matches!(req.kind, ActionKind::TypeText { .. })
+                                && !target_node.runtime_id.is_empty()))
                         && e.code == ErrorCode::Unsupported => {}
                     result => return result.map(UiaActOutcome::into_payload),
                 }
@@ -1067,6 +1106,7 @@ impl UiaEngine {
             kind,
             ActionKind::Invoke
                 | ActionKind::SetValue { .. }
+                | ActionKind::TypeText { .. }
                 | ActionKind::Toggle
                 | ActionKind::Select
                 | ActionKind::Expand
@@ -1111,12 +1151,22 @@ impl UiaEngine {
                 })
             }
             ActionKind::Invoke => {
-                let (tier, done) = press(hwnd, &elem)?;
+                let pressed = press(hwnd, &elem, true)?;
+                Ok(UiaActOutcome {
+                    tier_used: pressed.tier.into(),
+                    resolved_rect: rect,
+                    refound,
+                    detail: pressed.receipt(&format!("{:?}", node.name)),
+                    focus_verified: false,
+                })
+            }
+            ActionKind::TypeText { text } => {
+                let tier = insert_text(hwnd, &elem, node, text)?;
                 Ok(UiaActOutcome {
                     tier_used: tier.into(),
                     resolved_rect: rect,
                     refound,
-                    detail: format!("{done} {:?}", node.name),
+                    detail: format!("typed {} chars into {:?}", text.chars().count(), node.name),
                     focus_verified: false,
                 })
             }
@@ -1307,14 +1357,16 @@ impl UiaEngine {
 const PRESS_WAIT: std::time::Duration = std::time::Duration::from_millis(1_500);
 
 /// Run a UIA pattern call that enters the app's own handler. A handler that opens a modal dialog
-/// returns only when the dialog closes. An outstanding call has an unknown outcome, not success:
-/// stop the default batch and never try a foreground click in its place.
+/// returns only when the dialog closes, so a new window of the app also ends the wait: the press
+/// did its work. Without one, an outstanding call has an unknown outcome, not success: stop the
+/// default batch and never try a foreground click in its place.
 #[cfg(windows)]
 fn call_handler<P: Send + 'static>(
     hwnd: u64,
+    windows: &WindowWatch,
     pattern: P,
     call: fn(&P) -> windows::core::Result<()>,
-) -> Result<(), RpcError> {
+) -> Result<Option<Opened>, RpcError> {
     use std::sync::{Mutex, mpsc};
     use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
     use windows::Win32::UI::Accessibility::UIA_E_ELEMENTNOTENABLED;
@@ -1365,10 +1417,89 @@ fn call_handler<P: Send + 'static>(
         return Err(RpcError::new(ErrorCode::Internal, format!("press COM initialization failed: {hr:?}")));
     }
     let _ = submit.send(pattern);
-    rx.recv_timeout(PRESS_WAIT.saturating_sub(start.elapsed())).map_err(|_| {
-        RpcError::new(ErrorCode::Timeout, "press outcome unknown; the handler did not return")
-            .retryable(false).hint("inspect the window and any open dialog before sending more input")
-    })?
+    loop {
+        match rx.recv_timeout(std::time::Duration::from_millis(40)) {
+            Ok(result) => return result.map(|()| windows.opened()),
+            Err(mpsc::RecvTimeoutError::Timeout) if start.elapsed() < PRESS_WAIT => {
+                if let Some(opened) = windows.opened() {
+                    return Ok(Some(opened));
+                }
+            }
+            Err(_) => {
+                return Err(RpcError::new(
+                    ErrorCode::Timeout,
+                    "press outcome unknown; the handler did not return",
+                )
+                .retryable(false)
+                .hint("inspect the window and any open dialog before sending more input"));
+            }
+        }
+    }
+}
+
+/// A window that appeared while a control was pressed.
+#[cfg(windows)]
+struct Opened {
+    hwnd: u64,
+    title: String,
+}
+
+/// The windows an app shows before a press, to recognise one the press opens.
+#[cfg(windows)]
+struct WindowWatch {
+    pid: u32,
+    before: Vec<u64>,
+}
+
+#[cfg(windows)]
+impl WindowWatch {
+    fn new(hwnd: u64) -> Self {
+        let windows = crate::dpi::enumerate_windows(true).unwrap_or_default();
+        Self {
+            pid: windows.iter().find(|w| w.hwnd == hwnd).map_or(0, |w| w.pid),
+            before: windows.iter().map(|w| w.hwnd).collect(),
+        }
+    }
+
+    fn opened(&self) -> Option<Opened> {
+        if self.pid == 0 {
+            return None;
+        }
+        crate::dpi::enumerate_windows(false)
+            .ok()?
+            .into_iter()
+            .find(|w| {
+                w.pid == self.pid
+                    && w.class_name != "tooltips_class32"
+                    && !self.before.contains(&w.hwnd)
+            })
+            .map(|w| Opened { hwnd: w.hwnd, title: w.title })
+    }
+
+    /// Wait briefly for a window from a click that was only posted.
+    fn wait(&self) -> Option<Opened> {
+        (0..6).find_map(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            self.opened()
+        })
+    }
+}
+
+#[cfg(windows)]
+struct Pressed {
+    tier: &'static str,
+    done: &'static str,
+    opened: Option<Opened>,
+}
+
+#[cfg(windows)]
+impl Pressed {
+    fn receipt(&self, control: &str) -> String {
+        match &self.opened {
+            None => format!("{} {control}", self.done),
+            Some(w) => format!("{} {control}; opened {:?} hwnd {}", self.done, w.title, w.hwnd),
+        }
+    }
 }
 
 /// A UIA pattern used from another thread of the same multithreaded apartment.
@@ -1387,55 +1518,66 @@ const _: () = {
 };
 
 /// Press a control the way a click would: its Invoke pattern, or else the one thing the control
-/// does (toggle, select, open or close, its accessible default action).
-/// Returns the tier and the verb for the receipt.
+/// does (toggle, select, open or close, and with `default_action` its accessible default action).
 #[cfg(windows)]
 fn press(
     window: u64,
     elem: &windows::Win32::UI::Accessibility::IUIAutomationElement,
-) -> Result<(&'static str, &'static str), RpcError> {
-    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    default_action: bool,
+) -> Result<Pressed, RpcError> {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
     use windows::Win32::UI::Accessibility::*;
-    use windows::Win32::UI::WindowsAndMessaging::{BM_CLICK, GA_ROOTOWNER, GetAncestor, GetClassNameW, PostMessageW};
+    use windows::Win32::UI::WindowsAndMessaging::{BM_CLICK, PostMessageW};
 
+    let watch = WindowWatch::new(window);
     // Win32's own button provider runs the click handler inside the UIA call. If that opens a
     // dialog, UIA stops answering for the whole app until the dialog closes, so post the click.
-    if let Ok(hwnd) = unsafe { elem.CurrentNativeWindowHandle() }
-        && !hwnd.is_invalid()
+    if let Some((hwnd, class)) = native_control(window, elem)?
+        && (class == "button" || class.starts_with("windowsforms10.button."))
     {
-        let mut buf = [0u16; 128];
-        let len = unsafe { GetClassNameW(hwnd, &mut buf) } as usize;
-        let class = String::from_utf16_lossy(&buf[..len]).to_ascii_lowercase();
-        if class == "button" || class.starts_with("windowsforms10.button.") {
-            // UIA lists an owned dialog under its owner, so compare owners, not parents.
-            let root_owner = |w| unsafe { GetAncestor(w, GA_ROOTOWNER) };
-            if root_owner(hwnd) != root_owner(HWND(window as usize as *mut _)) {
-                return Err(RpcError::new(ErrorCode::StaleToken, "button is not in the target window"));
-            }
-            unsafe { PostMessageW(Some(hwnd), BM_CLICK, WPARAM(0), LPARAM(0)) }.map_err(|e| {
-                RpcError::new(ErrorCode::Internal, format!("could not post the click: {e}"))
-            })?;
-            return Ok(("tier1_button_click", "posted click to"));
-        }
+        unsafe { PostMessageW(Some(hwnd), BM_CLICK, WPARAM(0), LPARAM(0)) }.map_err(|e| {
+            RpcError::new(ErrorCode::Internal, format!("could not post the click: {e}"))
+        })?;
+        return Ok(Pressed {
+            tier: "tier1_button_click",
+            done: "posted click to",
+            opened: watch.wait(),
+        });
     }
 
+    // A click selects a row, item or tab. Invoke on one is a double-click in classic controls: it
+    // opens the file and takes the focus. XAML lists are the exception and report a click as Invoke.
+    let is_item = unsafe { elem.CurrentControlType() }.is_ok_and(|t| {
+        matches!(control_type_name(t), "ListItem" | "TreeItem" | "TabItem" | "DataItem")
+    });
+    if is_item
+        && !unsafe { elem.CurrentFrameworkId() }.is_ok_and(|f| f == "XAML")
+        && let Ok(p) = unsafe {
+            elem.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(
+                UIA_SelectionItemPatternId,
+            )
+        }
+    {
+        let opened = call_handler(window, &watch, MtaPattern(p), |p| unsafe { p.0.Select() })?;
+        return Ok(Pressed { tier: "tier1_uia_select", done: "selected", opened });
+    }
     if let Ok(p) = unsafe {
         elem.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
     } {
-        call_handler(window, MtaPattern(p), |p| unsafe { p.0.Invoke() })?;
-        return Ok(("tier1_uia_invoke", "invoked"));
+        let opened = call_handler(window, &watch, MtaPattern(p), |p| unsafe { p.0.Invoke() })?;
+        return Ok(Pressed { tier: "tier1_uia_invoke", done: "invoked", opened });
     }
     if let Ok(p) = unsafe {
         elem.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
     } {
-        call_handler(window, MtaPattern(p), |p| unsafe { p.0.Toggle() })?;
-        return Ok(("tier1_uia_toggle", "toggled"));
+        let opened = call_handler(window, &watch, MtaPattern(p), |p| unsafe { p.0.Toggle() })?;
+        return Ok(Pressed { tier: "tier1_uia_toggle", done: "toggled", opened });
     }
     if let Ok(p) = unsafe {
         elem.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
     } {
-        call_handler(window, MtaPattern(p), |p| unsafe { p.0.Select() })?;
-        return Ok(("tier1_uia_select", "selected"));
+        let opened = call_handler(window, &watch, MtaPattern(p), |p| unsafe { p.0.Select() })?;
+        return Ok(Pressed { tier: "tier1_uia_select", done: "selected", opened });
     }
     if let Ok(p) = unsafe {
         elem.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(
@@ -1444,28 +1586,309 @@ fn press(
     } {
         let open = unsafe { p.CurrentExpandCollapseState() }
             .is_ok_and(|state| state == ExpandCollapseState_Expanded);
-        if open {
-            call_handler(window, MtaPattern(p), |p| unsafe { p.0.Collapse() })?;
+        let opened = if open {
+            call_handler(window, &watch, MtaPattern(p), |p| unsafe { p.0.Collapse() })?
         } else {
-            call_handler(window, MtaPattern(p), |p| unsafe { p.0.Expand() })?;
-        }
-        let verb = if open { "closed" } else { "opened" };
-        return Ok(("tier1_uia_expand_collapse", verb));
+            call_handler(window, &watch, MtaPattern(p), |p| unsafe { p.0.Expand() })?
+        };
+        let done = if open { "closed" } else { "opened" };
+        return Ok(Pressed { tier: "tier1_uia_expand_collapse", done, opened });
     }
-    if let Ok(p) = unsafe {
-        elem.GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(
-            UIA_LegacyIAccessiblePatternId,
-        )
-    } && unsafe { p.CurrentDefaultAction() }.is_ok_and(|action| !action.is_empty())
+    if default_action
+        && let Ok(p) = unsafe {
+            elem.GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(
+                UIA_LegacyIAccessiblePatternId,
+            )
+        }
+        && unsafe { p.CurrentDefaultAction() }.is_ok_and(|action| !action.is_empty())
     {
-        call_handler(window, MtaPattern(p), |p| unsafe { p.0.DoDefaultAction() })?;
-        return Ok(("tier1_default_action", "pressed"));
+        let opened =
+            call_handler(window, &watch, MtaPattern(p), |p| unsafe { p.0.DoDefaultAction() })?;
+        return Ok(Pressed { tier: "tier1_default_action", done: "pressed", opened });
     }
     Err(RpcError::new(
         ErrorCode::Unsupported,
         "the control has no action to press",
     )
     .hint("click its position in a window capture instead"))
+}
+
+/// The Win32 control behind an element and its lower-case class. A handle outside the target
+/// window is refused; an owned dialog counts as inside, because UIA lists it under its owner.
+#[cfg(windows)]
+fn native_control(
+    window: u64,
+    elem: &windows::Win32::UI::Accessibility::IUIAutomationElement,
+) -> Result<Option<(windows::Win32::Foundation::HWND, String)>, RpcError> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{GA_ROOTOWNER, GetAncestor, GetClassNameW};
+
+    let Some(hwnd) = unsafe { elem.CurrentNativeWindowHandle() }
+        .ok()
+        .filter(|h| !h.is_invalid())
+    else {
+        return Ok(None);
+    };
+    let root_owner = |w| unsafe { GetAncestor(w, GA_ROOTOWNER) };
+    if root_owner(hwnd) != root_owner(HWND(window as usize as *mut _)) {
+        return Err(RpcError::new(
+            ErrorCode::StaleToken,
+            "the control is not in the target window",
+        ));
+    }
+    let mut buf = [0u16; 128];
+    let len = unsafe { GetClassNameW(hwnd, &mut buf) } as usize;
+    Ok(Some((hwnd, String::from_utf16_lossy(&buf[..len]).to_ascii_lowercase())))
+}
+
+/// Type into a field without focusing it: at the end of a native edit control, or as the value
+/// of an empty one. Anything else is `Unsupported` and needs real keys, as does a field that
+/// already has the keyboard, where real keys behave exactly like the person's.
+#[cfg(windows)]
+fn insert_text(
+    window: u64,
+    elem: &windows::Win32::UI::Accessibility::IUIAutomationElement,
+    node: &UiNode,
+    text: &str,
+) -> Result<&'static str, RpcError> {
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::Accessibility::*;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        ES_MULTILINE, ES_READONLY, GWL_STYLE, GetWindowLongW, SMTO_ABORTIFHUNG,
+        SendMessageTimeoutW, WM_GETTEXTLENGTH,
+    };
+    const EM_SETSEL: u32 = 0x00B1;
+    const EM_REPLACESEL: u32 = 0x00C2;
+
+    let unsupported = |why: &str| Err(RpcError::new(ErrorCode::Unsupported, why));
+    // An empty replacement deletes the selection; an embedded NUL cuts the message short.
+    if text.is_empty() || text.contains('\0') {
+        return Err(RpcError::new(ErrorCode::InvalidRequest, "type_text needs nonempty text without NUL"));
+    }
+    let has_keyboard = unsafe { elem.CurrentHasKeyboardFocus() }.is_ok_and(|f| f.as_bool())
+        && crate::input::verify_window_foreground(window).is_ok();
+    let breaks = text.contains(['\r', '\n']);
+    if let Some((edit, class)) = native_control(window, elem)?
+        && (class == "edit"
+            || class.starts_with("richedit")
+            || class.starts_with("windowsforms10.edit.")
+            || class.starts_with("windowsforms10.richedit"))
+    {
+        let style = unsafe { GetWindowLongW(edit, GWL_STYLE) };
+        if style & ES_READONLY != 0 {
+            return Err(RpcError::new(
+                ErrorCode::InvalidRequest,
+                format!("{} {:?} is read-only", node.role, node.name),
+            ));
+        }
+        if has_keyboard {
+            return unsupported("the control has the keyboard; type with keys");
+        }
+        if breaks && style & ES_MULTILINE == 0 {
+            return unsupported("a line break in a single-line field needs keys");
+        }
+        let send = |edit: HWND, msg: u32, w: usize, l: isize| {
+            let mut answer = 0usize;
+            let sent = unsafe {
+                SendMessageTimeoutW(
+                    edit,
+                    msg,
+                    WPARAM(w),
+                    LPARAM(l),
+                    SMTO_ABORTIFHUNG,
+                    2_000,
+                    Some(&mut answer),
+                )
+            };
+            (sent.0 != 0).then_some(answer)
+        };
+        let Some(before) = send(edit, WM_GETTEXTLENGTH, 0, 0) else {
+            return Err(RpcError::new(
+                ErrorCode::ProviderHung,
+                "the field is not answering; nothing was typed",
+            ));
+        };
+        let wide: Vec<u16> = text
+            .replace("\r\n", "\n")
+            .replace(['\r', '\n'], "\r\n")
+            .encode_utf16()
+            .chain([0])
+            .collect();
+        // Add at the end: this field has no caret the caller could have placed, and setting its
+        // value leaves the caret at the start. Offsets past the end are clamped to it.
+        const END: usize = i32::MAX as usize;
+        if send(edit, EM_SETSEL, END, END as isize).is_none() {
+            return Err(RpcError::new(
+                ErrorCode::ProviderHung,
+                "the field is not answering; nothing was typed",
+            ));
+        }
+        // The first argument lets the person undo it.
+        let sent = send(edit, EM_REPLACESEL, 1, wide.as_ptr() as isize);
+        let after = send(edit, WM_GETTEXTLENGTH, 0, 0);
+        // A single-line Edit silently clips text at its character limit.
+        let complete = match after {
+            Some(after) if style & ES_MULTILINE == 0 => after == before + wide.len() - 1,
+            Some(after) => after > before,
+            None => false,
+        };
+        if sent.is_none() || !complete {
+            return Err(RpcError::new(
+                ErrorCode::Timeout,
+                "could not confirm the typed text; read the field before typing again",
+            )
+            .retryable(false));
+        }
+        return Ok("tier1_edit_insert");
+    }
+    if node.role == "Edit"
+        && let Ok(p) = unsafe {
+            elem.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+        }
+    {
+        let readonly = unsafe { p.CurrentIsReadOnly() };
+        if readonly.as_ref().is_ok_and(|r| r.as_bool()) {
+            return Err(RpcError::new(ErrorCode::InvalidRequest, format!("Edit {:?} is read-only", node.name)));
+        }
+        // A provider may mask a nonempty password as an empty value. Never replace it.
+        if has_keyboard || breaks || readonly.is_err()
+            || !unsafe { elem.CurrentIsPassword() }.is_ok_and(|b| !b.as_bool())
+            || !unsafe { p.CurrentValue() }.is_ok_and(|v| v.is_empty())
+        {
+            return unsupported("this field needs keys");
+        }
+        unsafe { p.SetValue(&windows::core::BSTR::from(text)) }.map_err(|e| {
+            RpcError::new(ErrorCode::Internal, format!("SetValue failed: {e}"))
+                .retryable(false)
+        })?;
+        return Ok("tier1_uia_value");
+    }
+    unsupported("this field takes text only from the keyboard")
+}
+
+/// How long an unread Chromium page may take to build its accessibility tree.
+#[cfg(windows)]
+const PAGE_WAIT: std::time::Duration = std::time::Duration::from_millis(2_500);
+
+#[cfg(windows)]
+fn is_unowned(hwnd: u64) -> bool {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{GW_OWNER, GetWindow};
+    unsafe { GetWindow(HWND(hwnd as usize as *mut _), GW_OWNER) }.is_err()
+}
+
+#[cfg(windows)]
+impl UiaEngine {
+    /// Press the control at a screen point without moving the mouse or raising the window.
+    /// `Unsupported` means no single pressable control is there, so a real click is needed.
+    fn press_at(
+        &mut self,
+        hwnd: u64,
+        point: Point,
+        expect_frame: Option<Rect>,
+    ) -> Result<UiaActOutcome, RpcError> {
+        let needs_mouse = |e: RpcError| RpcError::new(ErrorCode::Unsupported, e.message);
+        let visible = is_top_at(hwnd, point);
+        let (elem, role) = if visible {
+            self.control_under(point).map_err(needs_mouse)?
+        } else {
+            self.covered_control_at(hwnd, point).map_err(needs_mouse)?
+        };
+        let name = unsafe { elem.CurrentName() }.map(|n| n.to_string()).unwrap_or_default();
+        let control = format!("{role} {name:?} at ({}, {})", point.x, point.y);
+        if unsafe { elem.CurrentIsEnabled() }.is_ok_and(|enabled| !enabled.as_bool()) {
+            return Err(RpcError::new(ErrorCode::InvalidRequest, format!("{control} is disabled")));
+        }
+        // The point came from an image: the window must still be where that image was taken.
+        if let Some(expected) = expect_frame
+            && crate::dpi::window_visible_rect(hwnd) != Some(expected)
+        {
+            return Err(RpcError::new(
+                ErrorCode::StaleCapture,
+                "the window moved or changed size; nothing was pressed",
+            )
+            .retryable(true)
+            .hint("capture the window again and read the point from the new image"));
+        }
+        crate::input::verify_point_in_window(hwnd, point)?;
+        // ElementFromPoint searches the whole desktop. Another window can cover this one
+        // during the lookup, and a virtual control need not expose its own native handle.
+        if visible {
+            crate::input::verify_hit_window(hwnd, point)?;
+        } else if let Ok(r) = unsafe { elem.CurrentBoundingRectangle() }
+            && !Rect::from_ltrb(r.left, r.top, r.right, r.bottom).contains(point)
+        {
+            return Err(RpcError::new(ErrorCode::StaleCapture, "the control moved away from the point"));
+        }
+        let pressed = press(hwnd, &elem, false)?;
+        Ok(UiaActOutcome {
+            tier_used: pressed.tier.into(),
+            resolved_rect: Some(Rect::new(point.x, point.y, 1, 1)),
+            refound: false,
+            detail: pressed.receipt(&control),
+            focus_verified: false,
+        })
+    }
+
+    /// The pressable control the app itself reports under a visible point.
+    fn control_under(
+        &self,
+        point: Point,
+    ) -> Result<(windows::Win32::UI::Accessibility::IUIAutomationElement, &'static str), RpcError>
+    {
+        use windows::Win32::Foundation::POINT;
+        let uia = |e: windows::core::Error| {
+            RpcError::new(ErrorCode::Unsupported, format!("no control can be read there: {e}"))
+        };
+        let mut elem = unsafe {
+            self.automation.ElementFromPoint(POINT { x: point.x, y: point.y })
+        }
+        .map_err(uia)?;
+        let walker = unsafe { self.automation.ControlViewWalker() }.map_err(uia)?;
+        for _ in 0..16 {
+            let role = unsafe { elem.CurrentControlType() }.map(control_type_name).map_err(uia)?;
+            match point_role(role) {
+                PointRole::Control => return Ok((elem, role)),
+                PointRole::Inside => elem = unsafe { walker.GetParentElement(&elem) }.map_err(uia)?,
+                PointRole::Other => break,
+            }
+        }
+        Err(RpcError::new(ErrorCode::Unsupported, "no pressable control is there"))
+    }
+
+    /// The pressable control at a point of a window that others cover, from the window's own
+    /// tree. Only when everything at the point is nested: two separate elements there mean one
+    /// lies over the other, and the tree does not say which.
+    fn covered_control_at(
+        &mut self,
+        hwnd: u64,
+        point: Point,
+    ) -> Result<(windows::Win32::UI::Accessibility::IUIAutomationElement, &'static str), RpcError>
+    {
+        self.observe(&ObserveRequest { max_nodes: 5_000, ..ObserveRequest::for_hwnd(hwnd) })?;
+        let node = self
+            .ledger
+            .latest(hwnd)
+            .filter(|snap| !snap.truncated)
+            .and_then(|snap| nested_control_at(&snap.nodes, point))
+            .cloned()
+            .ok_or_else(|| {
+                RpcError::new(ErrorCode::Unsupported, "no single pressable control is there")
+            })?;
+        let elem = self.find_live_element_for_node(hwnd, &node)?;
+        let role = unsafe { elem.CurrentControlType() }.map(control_type_name).unwrap_or("Control");
+        Ok((elem, role))
+    }
+}
+
+/// Whether `hwnd` is the window a click at this point would reach.
+#[cfg(windows)]
+fn is_top_at(hwnd: u64, point: Point) -> bool {
+    use windows::Win32::Foundation::{HWND, POINT};
+    use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, WindowFromPoint};
+    let hit = unsafe { WindowFromPoint(POINT { x: point.x, y: point.y }) };
+    let root = unsafe { GetAncestor(hit, GA_ROOT) };
+    root == HWND(hwnd as usize as *mut _)
 }
 
 #[cfg(windows)]
