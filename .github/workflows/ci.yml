@@ -47,6 +47,9 @@ jobs:
           $text = (Get-Content -Raw out\batch.json | ConvertFrom-Json).result.steps[-1].result.compact_text
           $text
           if ($text -notmatch '2 of 4 packed') { throw 'the example did not end as expected' }
+      - name: Measure
+        shell: pwsh
+        run: ./examples/measure.ps1 | Tee-Object out\numbers.txt
       - uses: actions/upload-artifact@v5
         if: always()
         with:
