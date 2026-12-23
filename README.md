@@ -81,10 +81,11 @@ schtasks /Run /TN Winhand
 
 `install-task` makes a scheduled task named `Winhand` that starts winhand whenever you sign in. `schtasks /Run` starts it now. `doctor` checks the session, the screens and the capture support. The exe has no publisher's signature, so Windows or a virus scanner may warn about it. The release page has its SHA-256 sum.
 
-To update, run `schtasks /End /TN Winhand` and then the lines from `cd` on. To remove it:
+To update, stop winhand with the first two lines below and then run the lines above from `curl.exe` on. To remove it:
 
 ```powershell
-schtasks /End /TN Winhand
+cd C:\ProgramData\winhand
+'{"method":"shutdown"}' | .\winhand.exe call --op -
 schtasks /Delete /TN Winhand /F
 cd C:\
 Remove-Item -Recurse -Force C:\ProgramData\winhand
@@ -149,14 +150,14 @@ There is no list of forbidden apps and no question before a step such as "Send" 
 
 ## Numbers
 
-Medians of 20 requests to the example app, on GitHub's `windows-latest` machine, 2026-12-23, version 0.3.7. The checks print them on every run ([examples/measure.ps1](examples/measure.ps1)).
+Medians of 20 requests to the example app in two runs on GitHub's `windows-latest` machine, 2026-12-23, versions 0.3.7 and 0.3.8. The checks print them on every run ([examples/measure.ps1](examples/measure.ps1)).
 
 | | In the daemon | With starting the command |
 |---|---|---|
-| Read the window | 40 ms | 67 ms |
-| Press a box | 159 ms | 184 ms |
-| Take a picture of the window | 112 ms | 142 ms |
-| Press a box, wait until nothing moves, read | 320 ms | 352 ms |
+| Read the window | 26 to 40 ms | 46 to 67 ms |
+| Press a box | 145 to 159 ms | 168 to 184 ms |
+| Take a picture of the window | 100 to 112 ms | 125 to 142 ms |
+| Press a box, wait until nothing moves, read | 290 to 320 ms | 317 to 352 ms |
 
 The exe has 2 MB. Large windows take longer than the example app.
 

@@ -70,12 +70,14 @@ jobs:
         shell: pwsh
         run: ./examples/measure.ps1 | Tee-Object out\numbers.txt
       - name: Remove it
-        shell: pwsh
+        shell: powershell
         run: |
-          schtasks /End /TN Winhand
+          cd C:\ProgramData\winhand
+          '{"method":"shutdown"}' | .\winhand.exe call --op -
           schtasks /Delete /TN Winhand /F
           cd C:\
           Start-Sleep 2
+          Get-Process winhand -ErrorAction SilentlyContinue
           Remove-Item -Recurse -Force C:\ProgramData\winhand
       - uses: actions/upload-artifact@v5
         if: always()
