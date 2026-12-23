@@ -27,6 +27,23 @@ One JSON request goes in, one JSON answer comes back. This page describes versio
 - `front` brings an app forward unless it is there already.
 - `read` copies a control, some rows of a list or the clipboard into the answer. With `"as": "name"` a later step can use the value as `{name}`.
 - `expect` checks that a text or a state is there, or gone.
+- `wait` in droidhand can name several texts with `"any": ["Sent", "Try again"]`, and `matched` says which one came. `"new": true` in the condition counts only what was not there before the last step. The wait ends early with `settled` when the screen has come to rest without the text; `"full": true` on the step waits to the end.
+
+## What droidhand takes beside the steps
+
+These stand next to `"steps"`:
+
+| Field | What it does |
+|---|---|
+| `"observe": true` | adds the screen after the last step, as `after` |
+| `"never": ["Pay"]` | refuses to press anything with that name, whatever the steps say |
+| `"app": "Clock"` | lists and presses only this app |
+| `"keep_going": true` | goes on after a failed step |
+| `"changes": true` | gives only the lines that are new since the last listing |
+| `"private": true` | shows one-time codes and what notifications say, which are left out otherwise |
+| `"nobody_is_there": true` | acts although the phone does not tell when somebody touches it |
+
+A target can say `"within": "Tent"` to mean the row with that text, and `scroll` takes `"direction": "down"` or `"until": "Storage"`.
 
 ## Actions
 
@@ -41,6 +58,9 @@ One JSON request goes in, one JSON answer comes back. This page describes versio
 
 - **Places.** machand counts in points, winhand in physical pixels, droidhand on a screen whose longer side is 1280.
 - **The end of a batch.** For the last state add an `observe` step in machand and winhand, and `"observe": true` in droidhand. `final_observe_diff` works in winhand only.
+- **The answer to a batch.** In machand and winhand `completed` is the number of steps that worked, `failed_step` counts from 0, and the `ok` of the whole answer stays true when a step fails. In droidhand `completed` is true or false, `failed_step` and `error.step` count from 1, and a failed step makes `ok` false, gives exit code 1 and adds the screen as `after`.
+- **Text instead of JSON.** `droidhand call --text` prints the steps and the screen as plain text. In machand and winhand read `compact_text`.
+- **`ping`.** droidhand answers with `holds_screen`, `locked`, `awake` and a sentence in `says`.
 - **Did anything happen?** `retryable: true` in an error means that the step was not carried out. In winhand and droidhand some input may have gone out while the step was prepared, so look first. droidhand also says `sent` for each failed step and for the whole batch.
 - **Mistakes in a request.** machand and winhand refuse a field they do not know, except in machand's own `menu` and `permissions`. droidhand ignores it.
 - **Numbers of controls.** All three print `[token:number]`. In droidhand a control keeps its number while its name stays the same. In machand and winhand a number belongs to the reading that printed it and works for the last eight readings of a window.
