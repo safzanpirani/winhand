@@ -1,0 +1,56 @@
+name: ci
+on:
+  push:
+    paths-ignore: ["**/*.md", "docs/**"]
+  pull_request:
+    paths-ignore: ["**/*.md", "docs/**"]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  # The protocol crate and everything that is not Windows code.
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - run: cargo test --workspace --locked
+
+  # Installs winhand the way the README says and runs its example.
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+      - run: cargo test --workspace --locked
+      - run: cargo build --release --locked
+      - name: Install
+        shell: pwsh
+        run: |
+          mkdir C:\ProgramData\winhand
+          copy target\release\winhand.exe C:\ProgramData\winhand\
+          C:\ProgramData\winhand\winhand.exe install-task --exe C:\ProgramData\winhand\winhand.exe
+          schtasks /Run /TN Winhand
+          Start-Sleep 5
+          C:\ProgramData\winhand\winhand.exe doctor
+      - name: Run the example
+        shell: pwsh
+        run: |
+          $winhand = 'C:\ProgramData\winhand\winhand.exe'
+          mkdir out | Out-Null
+          Start-Process powershell -ArgumentList '-ExecutionPolicy', 'Bypass', '-File', 'examples\packing-list.ps1'
+          Start-Sleep 8
+          '{"method":"windows"}' | & $winhand call --op - | Tee-Object out\windows.json
+          '{"method":"observe","window":{"title":"Packing list"}}' | & $winhand call --op - | Tee-Object out\observe.json
+          Get-Content -Raw examples\packing-list.json | & $winhand call --op - | Tee-Object out\batch.json
+          '{"method":"capture","window":{"title":"Packing list"},"format":"png"}' | & $winhand call --op - --out-body out\capture.png | Tee-Object out\capture.json
+          $text = (Get-Content -Raw out\batch.json | ConvertFrom-Json).result.steps[-1].result.compact_text
+          $text
+          if ($text -notmatch '2 of 4 packed') { throw 'the example did not end as expected' }
+      - uses: actions/upload-artifact@v5
+        if: always()
+        with:
+          name: windows
+          path: |
+            out
+            target/release/winhand.exe
