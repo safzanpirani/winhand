@@ -1,0 +1,5 @@
+{"method":"batch","window":{"title":"Packing list"},"steps":[
+  {"step":"act","target":{"by":"locator","name":"New item"},"kind":{"action":"set_value","value":"Stove"}},
+  {"step":"act","target":{"by":"locator","name":"Add"},"kind":{"action":"invoke"}},
+  {"step":"act","target":{"by":"locator","name":"Rain jacket"},"kind":{"action":"invoke"}},
+  {"step":"observe"}]}

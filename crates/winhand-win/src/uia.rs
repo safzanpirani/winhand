@@ -486,6 +486,7 @@ impl UiaEngine {
                     selected: None,
                     toggle_state: None,
                     actions: Vec::new(),
+                    is_password: None,
                 }),
                 false,
             )),
@@ -663,6 +664,7 @@ impl UiaEngine {
             UIA_ControlTypePropertyId,
             UIA_ProcessIdPropertyId,
             UIA_IsEnabledPropertyId,
+            UIA_IsPasswordPropertyId,
             UIA_IsOffscreenPropertyId,
             UIA_HasKeyboardFocusPropertyId,
             UIA_NamePropertyId,
@@ -1963,6 +1965,7 @@ fn extract_cached_node(
     let runtime_id = read_runtime_id(elem);
 
     let value = cached_string_prop(elem, UIA_ValueValuePropertyId);
+    let is_password = UiNode::takes_text(&role).then(|| cached_answer(elem, UIA_IsPasswordPropertyId)).flatten();
     let selected = cached_bool_prop(elem, UIA_SelectionItemIsSelectedPropertyId);
     let toggle_state = cached_i32_prop(elem, UIA_ToggleToggleStatePropertyId).map(|v| match v {
         0 => "off".to_string(),
@@ -2012,7 +2015,9 @@ fn extract_cached_node(
         selected,
         toggle_state,
         actions,
+        is_password,
     }
+    .guarded()
 }
 
 #[cfg(windows)]
@@ -2021,6 +2026,16 @@ fn cached_bool_prop(
     prop: windows::Win32::UI::Accessibility::UIA_PROPERTY_ID,
 ) -> Option<bool> {
     let var = unsafe { elem.GetCachedPropertyValue(prop) }.ok()?;
+    bool::try_from(&var).ok()
+}
+
+/// Like `cached_bool_prop`, but nothing when the app has no answer and Windows would fill in its default.
+#[cfg(windows)]
+fn cached_answer(
+    elem: &windows::Win32::UI::Accessibility::IUIAutomationElement,
+    prop: windows::Win32::UI::Accessibility::UIA_PROPERTY_ID,
+) -> Option<bool> {
+    let var = unsafe { elem.GetCachedPropertyValueEx(prop, true) }.ok()?;
     bool::try_from(&var).ok()
 }
 

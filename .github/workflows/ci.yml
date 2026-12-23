@@ -1,0 +1,101 @@
+name: ci
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["**/*.md", "docs/**"]
+  pull_request:
+    paths-ignore: ["**/*.md", "docs/**"]
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  # The protocol crate and everything that is not Windows code.
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - run: cargo test --workspace --locked
+
+  # Installs winhand the way the README says and runs its example.
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+      - run: cargo test --workspace --locked
+      - run: cargo build --release --locked
+      - name: Install
+        shell: pwsh
+        run: |
+          mkdir C:\ProgramData\winhand
+          copy target\release\winhand.exe C:\ProgramData\winhand\
+          cd C:\ProgramData\winhand
+          .\winhand.exe install-task --exe C:\ProgramData\winhand\winhand.exe
+          schtasks /Run /TN Winhand
+          Start-Sleep 5
+          .\winhand.exe doctor
+      - name: Run the example
+        shell: pwsh
+        run: |
+          $winhand = 'C:\ProgramData\winhand\winhand.exe'
+          mkdir out | Out-Null
+          Start-Process powershell -ArgumentList '-ExecutionPolicy', 'Bypass', '-File', 'examples\packing-list.ps1'
+          Start-Sleep 8
+          '{"method":"windows"}' | & $winhand call --op - | Tee-Object out\windows.json
+          '{"method":"observe","window":{"title":"Packing list"}}' | & $winhand call --op - | Tee-Object out\observe.json
+          Get-Content -Raw examples\packing-list.json | & $winhand call --op - | Tee-Object out\batch.json
+          '{"method":"capture","window":{"title":"Packing list"},"format":"png"}' | & $winhand call --op - --out-body out\capture.png | Tee-Object out\capture.json
+          $text = (Get-Content -Raw out\batch.json | ConvertFrom-Json).result.steps[-1].result.compact_text
+          $text
+          if ($text -notmatch '2 of 4 packed') { throw 'the example did not end as expected' }
+      - name: Hold back passwords
+        shell: pwsh
+        run: |
+          Start-Process powershell -ArgumentList '-ExecutionPolicy', 'Bypass', '-File', '.github\password-form.ps1'
+          Start-Sleep 5
+          $reply = '{"method":"observe","window":{"title":"Sign in"}}' | & 'C:\ProgramData\winhand\winhand.exe' call --op -
+          $reply
+          $edits = ($reply | ConvertFrom-Json).result.nodes.node | Where-Object role -eq 'Edit'
+          if ($reply -match 'hunter2') { throw 'a password was read' }
+          if (@($edits | Where-Object is_password -eq $true).Count -ne 1) { throw 'the field for the password is not marked' }
+          if (($edits | Where-Object is_password -eq $false).value -ne 'Anna') { throw 'the other field has lost its value' }
+      - name: Run the commands of the README in Windows PowerShell
+        shell: powershell
+        run: |
+          Start-Process notepad
+          Start-Sleep 5
+          cd C:\ProgramData\winhand
+          function Check($reply) { $reply = $reply | ConvertFrom-Json; if (-not $reply.ok) { throw ($reply.error | ConvertTo-Json) }; $reply.result.compact_text; if ($reply.result.steps) { $reply.result.steps[-1].result.compact_text } }
+          Check ('{"method":"windows"}' | .\winhand.exe call --op -)
+          Check ('{"method":"observe","window":{"process":"notepad.exe"}}' | .\winhand.exe call --op -)
+          Check ('{"method":"capture","window":{"title":"Notepad"}}' | .\winhand.exe call --op - --out-body window.jpg)
+          Check ('{"method":"batch","window":{"process":"notepad.exe"},"steps":[{"step":"focus_window"},{"step":"act","kind":{"action":"type_text","text":"hello"}},{"step":"act","kind":{"action":"hotkey","keys":["ctrl","a"]}},{"step":"observe"}]}' | .\winhand.exe call --op -)
+          Get-ChildItem window.jpg
+          $OutputEncoding = [Text.UTF8Encoding]::new()
+          $word = "Caf$([char]0xE9)"
+          $text = Check ('{"method":"batch","window":{"process":"notepad.exe"},"steps":[{"step":"act","kind":{"action":"type_text","text":"' + $word + '"}},{"step":"observe"}]}' | .\winhand.exe call --op -)
+          [Console]::OutputEncoding = [Text.UTF8Encoding]::new()
+          $text = Check ('{"method":"observe","window":{"process":"notepad.exe"}}' | .\winhand.exe call --op -)
+          if ("$text" -notmatch $word) { throw "the text did not arrive: $text" }
+      - name: Measure
+        shell: pwsh
+        run: ./examples/measure.ps1 | Tee-Object out\numbers.txt
+      - name: Remove it
+        shell: powershell
+        run: |
+          cd C:\ProgramData\winhand
+          '{"method":"shutdown"}' | .\winhand.exe call --op -
+          schtasks /Delete /TN Winhand /F
+          cd C:\
+          Start-Sleep 2
+          Get-Process winhand -ErrorAction SilentlyContinue
+          Remove-Item -Recurse -Force C:\ProgramData\winhand
+      - uses: actions/upload-artifact@v5
+        if: always()
+        with:
+          name: windows
+          path: |
+            out
+            target/release/winhand.exe
