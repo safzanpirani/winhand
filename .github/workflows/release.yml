@@ -3,7 +3,6 @@ name: release
 on:
   push:
     tags: ["v*"]
-    branches: [readme-family]
   workflow_dispatch:
 permissions:
   contents: write

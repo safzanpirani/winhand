@@ -41,9 +41,9 @@ One JSON request goes in, one JSON answer comes back. This page describes versio
 
 - **Places.** machand counts in points, winhand in physical pixels, droidhand on a screen whose longer side is 1280.
 - **The end of a batch.** For the last state add an `observe` step in machand and winhand, and `"observe": true` in droidhand. `final_observe_diff` works in winhand only.
-- **Did anything happen?** `retryable: true` in an error means that nothing was sent. droidhand also says `sent` for each failed step and for the whole batch.
+- **Did anything happen?** `retryable: true` in an error means that the step was not carried out. In winhand and droidhand some input may have gone out while the step was prepared, so look first. droidhand also says `sent` for each failed step and for the whole batch.
 - **Mistakes in a request.** machand and winhand refuse a field they do not know, except in machand's own `menu` and `permissions`. droidhand ignores it.
-- **Numbers of controls.** All three print `[token:number]`. In winhand and droidhand a control keeps its number across reads and is searched for if it moved. In machand a number belongs to the reading that printed it. It works while its control is unchanged, for the last eight readings of a window.
+- **Numbers of controls.** All three print `[token:number]`. In droidhand a control keeps its number while its name stays the same. In machand and winhand a number belongs to the reading that printed it and works for the last eight readings of a window.
 
 ## winhand in detail
 

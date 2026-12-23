@@ -29,10 +29,11 @@ jobs:
         run: |
           mkdir C:\ProgramData\winhand
           copy target\release\winhand.exe C:\ProgramData\winhand\
-          C:\ProgramData\winhand\winhand.exe install-task --exe C:\ProgramData\winhand\winhand.exe
+          cd C:\ProgramData\winhand
+          .\winhand.exe install-task --exe C:\ProgramData\winhand\winhand.exe
           schtasks /Run /TN Winhand
           Start-Sleep 5
-          C:\ProgramData\winhand\winhand.exe doctor
+          .\winhand.exe doctor
       - name: Run the example
         shell: pwsh
         run: |
@@ -53,7 +54,7 @@ jobs:
           Start-Process notepad
           Start-Sleep 5
           cd C:\ProgramData\winhand
-          function Check($reply) { $reply = $reply | ConvertFrom-Json; if (-not $reply.ok) { throw ($reply.error | ConvertTo-Json) }; $reply.result.compact_text; $reply.result.steps[-1].result.compact_text }
+          function Check($reply) { $reply = $reply | ConvertFrom-Json; if (-not $reply.ok) { throw ($reply.error | ConvertTo-Json) }; $reply.result.compact_text; if ($reply.result.steps) { $reply.result.steps[-1].result.compact_text } }
           Check ('{"method":"windows"}' | .\winhand.exe call --op -)
           Check ('{"method":"observe","window":{"process":"notepad.exe"}}' | .\winhand.exe call --op -)
           Check ('{"method":"capture","window":{"title":"Notepad"}}' | .\winhand.exe call --op - --out-body window.jpg)
@@ -73,6 +74,7 @@ jobs:
         run: |
           schtasks /End /TN Winhand
           schtasks /Delete /TN Winhand /F
+          cd C:\
           Start-Sleep 2
           Remove-Item -Recurse -Force C:\ProgramData\winhand
       - uses: actions/upload-artifact@v5
