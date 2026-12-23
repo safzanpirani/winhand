@@ -307,7 +307,7 @@ dependencies = [
 
 [[package]]
 name = "winhand"
-version = "0.3.8"
+version = "0.3.9"
 dependencies = [
  "serde",
  "serde_json",
@@ -318,7 +318,7 @@ dependencies = [
 
 [[package]]
 name = "winhand-proto"
-version = "0.3.8"
+version = "0.3.9"
 dependencies = [
  "serde",
  "serde_json",
@@ -327,7 +327,7 @@ dependencies = [
 
 [[package]]
 name = "winhand-win"
-version = "0.3.8"
+version = "0.3.9"
 dependencies = [
  "jpeg-encoder",
  "png",

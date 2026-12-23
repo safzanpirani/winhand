@@ -1,9 +1,11 @@
 name: ci
 on:
   push:
+    branches: [main]
     paths-ignore: ["**/*.md", "docs/**"]
   pull_request:
     paths-ignore: ["**/*.md", "docs/**"]
+  workflow_dispatch:
 permissions:
   contents: read
 env:
@@ -48,6 +50,17 @@ jobs:
           $text = (Get-Content -Raw out\batch.json | ConvertFrom-Json).result.steps[-1].result.compact_text
           $text
           if ($text -notmatch '2 of 4 packed') { throw 'the example did not end as expected' }
+      - name: Hold back passwords
+        shell: pwsh
+        run: |
+          Start-Process powershell -ArgumentList '-ExecutionPolicy', 'Bypass', '-File', '.github\password-form.ps1'
+          Start-Sleep 5
+          $reply = '{"method":"observe","window":{"title":"Sign in"}}' | & 'C:\ProgramData\winhand\winhand.exe' call --op -
+          $reply
+          $edits = ($reply | ConvertFrom-Json).result.nodes.node | Where-Object role -eq 'Edit'
+          if ($reply -match 'hunter2') { throw 'a password was read' }
+          if (@($edits | Where-Object is_password -eq $true).Count -ne 1) { throw 'the field for the password is not marked' }
+          if (($edits | Where-Object is_password -eq $false).value -ne 'Anna') { throw 'the other field has lost its value' }
       - name: Run the commands of the README in Windows PowerShell
         shell: powershell
         run: |

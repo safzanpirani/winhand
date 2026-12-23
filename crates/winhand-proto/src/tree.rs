@@ -38,6 +38,26 @@ pub struct UiNode {
     pub toggle_state: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub actions: Vec<String>,
+    /// Text fields only: whether it takes a password. Missing when the app did not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_password: Option<bool>,
+}
+
+impl UiNode {
+    /// Whether text goes into this control, so that `is_password` has to be known.
+    #[must_use]
+    pub fn takes_text(role: &str) -> bool {
+        matches!(role, "Edit" | "ComboBox")
+    }
+
+    /// Hold back the value of a field for passwords, and of one that the app did not judge.
+    #[must_use]
+    pub fn guarded(mut self) -> Self {
+        if Self::takes_text(&self.role) && self.is_password != Some(false) {
+            self.value = None;
+        }
+        self
+    }
 }
 
 /// Opaque freshness-scoped element token (`s{epoch:08x}:{index}`).
@@ -756,6 +776,7 @@ mod tests {
             selected: None,
             toggle_state: None,
             actions: vec!["invoke".into()],
+            is_password: None,
         }
     }
 
@@ -763,6 +784,21 @@ mod tests {
         UiNode {
             rect: Rect::new(rect.0, rect.1, rect.2, rect.3),
             ..node(index, depth, role, "", None)
+        }
+    }
+
+    #[test]
+    fn only_a_field_that_was_judged_and_takes_no_password_gives_its_value() {
+        for (role, is_password, shown) in [
+            ("Edit", Some(false), true),
+            ("Edit", Some(true), false),
+            ("Edit", None, false),
+            ("ComboBox", None, false),
+            ("Slider", None, true),
+        ] {
+            let field = UiNode { is_password, ..node(1, 1, role, "Code", Some("4711")) }.guarded();
+            assert_eq!(field.value.is_some(), shown, "{role} {is_password:?}");
+            assert_eq!(listing(vec![field]).contains("4711"), shown);
         }
     }
 
