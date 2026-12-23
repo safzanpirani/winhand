@@ -4,11 +4,11 @@ winhand lets an AI agent or a script read and use the desktop apps of a Windows 
 
 machand, winhand and droidhand are one family. They take the same kind of request, so an agent that has learned one can use the others.
 
-| | Runs on | Written in | What differs |
-|---|---|---|---|
-| [machand](https://github.com/safzanpirani/machand) | macOS | Rust | Works in the background, typing and menu commands included. Needs two permissions from macOS. |
-| [winhand](https://github.com/safzanpirani/winhand) | Windows 10 and 11 | Rust | Reads and presses in the background. Typing mostly needs the window in front. |
-| [droidhand](https://github.com/safzanpirani/droidhand) | Android 16 or later, through adb | Rust, Java | One screen, so it works in front. Installs nothing on the phone. |
+| | System and language | What differs |
+|---|---|---|
+| [machand](https://github.com/safzanpirani/machand) | macOS, Rust | Works in the background, typing and menu commands included. |
+| [winhand](https://github.com/safzanpirani/winhand) | Windows 10 and 11, Rust | Reads and presses in the background. Typing mostly needs the window in front. |
+| [droidhand](https://github.com/safzanpirani/droidhand) | Android 16 or later, Rust and Java | Works on the screen in front, through adb. Installs nothing. |
 
 The [protocol page](https://github.com/safzanpirani/winhand/blob/main/docs/protocol.md) lists every request and where the three differ.
 
@@ -23,7 +23,8 @@ The agent asks for a window and gets its controls as text. The window above is d
 
 ```json
 {"method":"batch","window":{"title":"Packing list"},"steps":[
-  {"step":"act","target":{"by":"locator","name":"New item"},"kind":{"action":"set_value","value":"Stove"}},
+  {"step":"act","target":{"by":"locator","name":"New item"},
+   "kind":{"action":"set_value","value":"Stove"}},
   {"step":"act","target":{"by":"locator","name":"Add"},"kind":{"action":"invoke"}},
   {"step":"act","target":{"by":"locator","name":"Rain jacket"},"kind":{"action":"invoke"}},
   {"step":"observe"}]}
@@ -106,7 +107,7 @@ For an agent there is no MCP server. Every agent that can run a command on the P
 ```markdown
 Use `C:\ProgramData\winhand\winhand.exe call --op -` to work with Windows app windows. It reads one JSON request from stdin and answers in JSON.
 - Look: {"method":"windows"}, then {"method":"observe","window":{"title":"…"}}. Read `.result.compact_text`; leave out `.result.nodes`.
-- Act: {"method":"batch","window":{"title":"…"},"steps":[…,{"step":"observe"}]}. Send every step you already know in one request.
+- Act: {"method":"batch","window":{"title":"…"},"steps":[…,{"step":"observe"}]}. Send every step you already know in one request; the window afterwards is in `.result.steps[-1].result.compact_text`.
   A step is {"step":"act","target":{"by":"locator","name":"Save"},"kind":{"action":"invoke"}}.
   To fill a field use {"action":"set_value","value":"…"}. {"action":"type_text","text":"…"} and {"action":"hotkey","keys":["ctrl","s"]} need the window in front: put {"step":"focus_window"} before them.
 - An error with "retryable":true sent nothing. After any other error look again before you repeat the step.

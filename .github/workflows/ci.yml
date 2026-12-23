@@ -47,6 +47,18 @@ jobs:
           $text = (Get-Content -Raw out\batch.json | ConvertFrom-Json).result.steps[-1].result.compact_text
           $text
           if ($text -notmatch '2 of 4 packed') { throw 'the example did not end as expected' }
+      - name: Run the commands of the README in Windows PowerShell
+        shell: powershell
+        run: |
+          Start-Process notepad
+          Start-Sleep 5
+          cd C:\ProgramData\winhand
+          function Check($reply) { $reply = $reply | ConvertFrom-Json; if (-not $reply.ok) { throw ($reply.error | ConvertTo-Json) }; $reply.result.compact_text }
+          Check ('{"method":"windows"}' | .\winhand.exe call --op -)
+          Check ('{"method":"observe","window":{"process":"notepad.exe"}}' | .\winhand.exe call --op -)
+          Check ('{"method":"capture","window":{"title":"Notepad"}}' | .\winhand.exe call --op - --out-body window.jpg)
+          Check ('{"method":"batch","window":{"process":"notepad.exe"},"steps":[{"step":"focus_window"},{"step":"act","kind":{"action":"type_text","text":"hello"}},{"step":"act","kind":{"action":"hotkey","keys":["ctrl","a"]}},{"step":"observe"}]}' | .\winhand.exe call --op -)
+          Get-ChildItem window.jpg
       - name: Measure
         shell: pwsh
         run: ./examples/measure.ps1 | Tee-Object out\numbers.txt
