@@ -53,12 +53,18 @@ jobs:
           Start-Process notepad
           Start-Sleep 5
           cd C:\ProgramData\winhand
-          function Check($reply) { $reply = $reply | ConvertFrom-Json; if (-not $reply.ok) { throw ($reply.error | ConvertTo-Json) }; $reply.result.compact_text }
+          function Check($reply) { $reply = $reply | ConvertFrom-Json; if (-not $reply.ok) { throw ($reply.error | ConvertTo-Json) }; $reply.result.compact_text; $reply.result.steps[-1].result.compact_text }
           Check ('{"method":"windows"}' | .\winhand.exe call --op -)
           Check ('{"method":"observe","window":{"process":"notepad.exe"}}' | .\winhand.exe call --op -)
           Check ('{"method":"capture","window":{"title":"Notepad"}}' | .\winhand.exe call --op - --out-body window.jpg)
           Check ('{"method":"batch","window":{"process":"notepad.exe"},"steps":[{"step":"focus_window"},{"step":"act","kind":{"action":"type_text","text":"hello"}},{"step":"act","kind":{"action":"hotkey","keys":["ctrl","a"]}},{"step":"observe"}]}' | .\winhand.exe call --op -)
           Get-ChildItem window.jpg
+          $OutputEncoding = [Text.UTF8Encoding]::new()
+          $word = "Caf$([char]0xE9)"
+          $text = Check ('{"method":"batch","window":{"process":"notepad.exe"},"steps":[{"step":"act","kind":{"action":"type_text","text":"' + $word + '"}},{"step":"observe"}]}' | .\winhand.exe call --op -)
+          [Console]::OutputEncoding = [Text.UTF8Encoding]::new()
+          $text = Check ('{"method":"observe","window":{"process":"notepad.exe"}}' | .\winhand.exe call --op -)
+          if ("$text" -notmatch $word) { throw "the text did not arrive: $text" }
       - name: Measure
         shell: pwsh
         run: ./examples/measure.ps1 | Tee-Object out\numbers.txt

@@ -32,7 +32,8 @@ One JSON request goes in, one JSON answer comes back. This page describes versio
 
 | Action | machand | winhand | droidhand |
 |---|---|---|---|
-| `invoke`, `click`, `type_text`, `set_value`, `hotkey`, `scroll`, `window_state` | yes | yes | yes |
+| `invoke`, `click`, `type_text`, `set_value`, `hotkey`, `scroll` | yes | yes | yes |
+| `window_state` | yes | yes | `minimize` and `close` |
 | `toggle`, `select`, `expand`, `collapse`, `scroll_into_view`, `set_range_value`, `paste_text`, `place`, `locate` | yes | yes | no; `invoke` and `set_value` cover switches, lists and sliders |
 | `move` (the mouse) | refused | yes | no |
 
@@ -41,8 +42,8 @@ One JSON request goes in, one JSON answer comes back. This page describes versio
 - **Places.** machand counts in points, winhand in physical pixels, droidhand on a screen whose longer side is 1280.
 - **The end of a batch.** For the last state add an `observe` step in machand and winhand, and `"observe": true` in droidhand. `final_observe_diff` works in winhand only.
 - **Did anything happen?** `retryable: true` in an error means that nothing was sent. droidhand also says `sent` for each failed step and for the whole batch.
-- **Mistakes in a request.** machand and winhand refuse a field they do not know. droidhand ignores it.
-- **Numbers of controls.** All three print `[token:number]`. In winhand and droidhand a control keeps its number across reads and is searched for once if it moved. In machand a number belongs to one read, so take it from the latest one, or use names.
+- **Mistakes in a request.** machand and winhand refuse a field they do not know, except in machand's own `menu` and `permissions`. droidhand ignores it.
+- **Numbers of controls.** All three print `[token:number]`. In winhand and droidhand a control keeps its number across reads and is searched for if it moved. In machand a number belongs to the reading that printed it. It works while its control is unchanged, for the last eight readings of a window.
 
 ## winhand in detail
 

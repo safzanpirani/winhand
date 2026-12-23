@@ -100,7 +100,7 @@ cd C:\ProgramData\winhand
 '{"method":"capture","window":{"title":"Notepad"}}' | .\winhand.exe call --op - --out-body window.jpg
 ```
 
-`winhand --help` lists every command, option and exit code.
+Windows PowerShell 5.1 turns letters beyond ASCII into question marks when it pipes. Run `$OutputEncoding = [Text.UTF8Encoding]::new()` once in the session to send any text. `winhand --help` lists every command, option and exit code.
 
 For an agent there is no MCP server. Every agent that can run a command on the PC can use winhand; put this into its instructions, for example `AGENTS.md`:
 

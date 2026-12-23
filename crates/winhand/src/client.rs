@@ -32,7 +32,8 @@ pub fn run_call(args: &CallArgs) -> Result<(), CliError> {
         args.json_op.clone()
     };
 
-    let op: RequestOp = serde_json::from_str(&raw_op)
+    // Windows PowerShell can put a byte order mark before what it pipes.
+    let op: RequestOp = serde_json::from_str(raw_op.trim_start_matches('\u{feff}'))
         .map_err(|e| CliError::usage(format!("invalid RequestOp JSON: {e}")))?;
     let token = read_token_file(Path::new(&args.token_file)).map_err(|e| {
         not_sent(format!(
